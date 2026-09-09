@@ -92,6 +92,7 @@ from ._dm_data_ops import DataOpsMixin
 from ._dm_transforms_apply import TransformsApplyMixin
 from ._dm_transforms_add import TransformsAddMixin
 from ._dm_rendering import RenderingMixin
+from ._dm_rendering_videos import VideosRenderingMixin
 from ._dm_surface import SurfaceRenderingMixin
 from ._dm_visualize import VisualizeMixin
 from ._dm_audio import AudioMixin
@@ -105,6 +106,7 @@ class drawManeuver(
     TransformsApplyMixin,
     TransformsAddMixin,
     RenderingMixin,
+    VideosRenderingMixin,
     SurfaceRenderingMixin,
     VisualizeMixin,
     AudioMixin,
