@@ -910,6 +910,7 @@ bm.audio_video_out(rendered_audio="rec_from_supercollider.aiff")
 1. **is_sdr10bit**: SDR 10bit 入力を示すフラグ（BT.709 伝達特性かつビット深度8超）。自動検出。
 1. **force_hdr_mode**: HDR出力モードの強制設定。`None`=入力に従う、`"hlg"`=HLG強制、`"pq"`=PQ強制。
 1. **legacy_color**: `True` にすると、2026年12月に色のずれを直す前と同じ色で書き出す（既定は `False`）。詳しくは[以前の色で書き出す](#以前の色で書き出すlegacy_color)。
+1. **hw_prores**: `True` にすると、ProRes を Mac に内蔵のエンコーダで速く書き出す（既定は `False`）。詳しくは[ProRes を速く書き出す](#prores-を速く書き出すhw_prores)。
 1. **log**: 軌道操作ログ文字列。各メソッド呼び出しごとに蓄積され、出力ファイル名の生成に使用。
 1. **infolog**: 情報ログ文字列。`info_setting`で使用。
 1. **depth_to_sel_recfps**: 深度から選択記録FPSへのマッピング配列。マルチFPSレンダリングで使用。
@@ -2352,6 +2353,32 @@ bm.new_transprocess(render_clip_start=100, render_clip_end=500)
 > )
 > ```
 
+### ProRes を速く書き出す（`hw_prores`）
+
+ProRes（`out_type` の 3 / 4 / 6）を、Mac に内蔵の ProRes エンコーダで書き出します。
+
+```python
+bm = imgtrans.drawManeuver(videopath, sd=1)
+bm.hw_prores = True         # レンダリングの前に指定する
+bm.new_transprocess(out_type=bm.OUT_PRORES_422)
+```
+
+| 4K HDR・縦スリットを通しで書き出した時間（M4 Max） | `prores_ks`（既定） | `hw_prores = True` |
+|---|---:|---:|
+| 時間と空間の入れ替え、3,840 枚 | 2.6 分 | 1.4 分 |
+| `addTrans(3000)` | 1.9 分 | 1.1 分 |
+
+- **画質**: 4K の素材から作った 7 種類の画で、元の画との差は `prores_ks` より小さくなりました（輝度の PSNR で 3〜8 dB）。
+- **画素の値**: どちらも値がわずかに変わる圧縮なので、`prores_ks` で書いたものとは一致しません。色のタグ、コマ数、時刻は同じで、`prores_ks` で書いた映像とそのままつなげます。
+- **ファイルの大きさ**: 素材によって、14% 小さくなるものから 28% 大きくなるものまでありました。
+- **使えないとき**: 次の場合は自動で `prores_ks` に戻り、理由を表示します。
+  - 幅か高さが奇数（端の 1 画素が削られるため）
+  - ProRes のエンコーダを内蔵していない Mac（無印の M1 など）
+  - 内蔵エンコーダが対応しない大きさ（M4 Max では 23040×2160 は書けて、23040×4320 は書けない）
+  - `prores_videotoolbox` の入っていない ffmpeg
+- `rendered_npys_to_mov` / `rearrange_wide_video` / `export_segments` では、引数で `hw_prores=True` を渡します。
+- 透過つきの ProRes 4444（`overlay_tc_rate(text_only=True)` と `maneuver_2dplot(video_alpha=True)`）には効きません。
+
 ## `pretransprocess`
 `data`を`outnums`フレームに間引いた低解像度・低fps（10fps）のプレビュー動画を高速に書き出します。本番レンダリング前の軌道確認用です。時間座標が範囲外の場合はエラーメッセージを出して中断します。
 
@@ -2436,6 +2463,7 @@ bm.animationout_custome(elev=30, azim=-60, colormode='black')
 - `with_frame_num`(bool, default: `True`): フレーム番号を描画。
 - `recfps`(float, default: `480`): 実収録fps。
 - `export_only`(str, default: `"both"`): `"A"` | `"B"` | `"both"`。
+- `hw_prores`(bool, default: `False`): `True`でMacに内蔵のProResエンコーダを使う。
 
 ```python
 imgtrans.export_segments("src.mp4", "segments/", segment_sec=10, recfps=480)
@@ -2451,6 +2479,7 @@ imgtrans.export_segments("src.mp4", "segments/", segment_sec=10, recfps=480)
 - `images`(ndarray, optional): メモリ上の配列を直接渡す場合。
 - `per_frame`(bool, default: `False`): 1フレーム1npy形式。
 - `separate_out`(bool, default: `False`): sepごとに個別動画として出力。
+- `hw_prores`(bool, default: `False`): `True`でMacに内蔵のProResエンコーダを使う。
 
 ```python
 imgtrans.rendered_npys_to_mov("out/", npys_path="tmp/", sep_start=1, sep_end=6)
@@ -2464,6 +2493,7 @@ imgtrans.rendered_npys_to_mov("out/", npys_path="tmp/", sep_start=1, sep_end=6)
 - `roll_offset`(int, default: `0`): 横方向の循環シフト量（ピクセル）。
 - `sep_start`/`sep_end`(int, optional): npy入力時の範囲。
 - `out_fps`(int, default: `30`) / `out_type`(int, optional): 出力設定。
+- `hw_prores`(bool, default: `False`): `True`でMacに内蔵のProResエンコーダを使う。
 
 ### `rendered_mov_to_seq`
 レンダリング済み動画からフレームを静止画として切り出します（ffmpegベース・HDR色空間対応）。

@@ -48,6 +48,10 @@ class CoreMixin:
     OUT_PRORES_422_SDR  = 6
     OUT_H265_HW  = 7  # H.265 VideoToolbox HWエンコード（HDR10 10bit, 高速）
 
+    # True にすると、ProRes (out_type 3 / 4 / 6) を Mac のハードウェアで書き出す。数倍速い。
+    # 画素の値は、ソフトウェア (prores_ks) で書いたときとわずかに違う。使えないときは prores_ks で書く。
+    hw_prores = False
+
 
     # ===== 出力エンコーダ定義 =====
     _ENCODERS = {

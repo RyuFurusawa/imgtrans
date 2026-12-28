@@ -690,7 +690,7 @@ class DataOpsMixin:
       3: OUT_PRORES_422
           - Apple ProRes 422 HQ。
           - 10bit 4:2:2, 高品質中間素材向け。
-          - CPUエンコードのみ。
+          - CPUでエンコード。hw_prores = True でMacに内蔵のエンコーダを使う (4 と 6 も同じ)。
     
       4: OUT_PRORES_4444
           - Apple ProRes 4444。

@@ -965,6 +965,7 @@ The class initialization method takes the attributes of the video path, scan dir
 1. **is_sdr10bit**: Boolean flag indicating SDR 10bit input (BT.709 transfer with bit depth > 8). Detected automatically.
 1. **force_hdr_mode**: Force specific HDR output mode. `None` = follow input, `"hlg"` = force HLG, `"pq"` = force PQ.
 1. **legacy_color**: When `True`, renders with the colors used before the color fix of December 2026 (default `False`). See [Rendering with the previous colors](#rendering-with-the-previous-colors-legacy_color).
+1. **hw_prores**: When `True`, encodes ProRes with the faster encoder built into the Mac (default `False`). See [Faster ProRes output](#faster-prores-output-hw_prores).
 1. **log**: Accumulated maneuver operation log string. Built up by each method call for output filename generation.
 1. **infolog**: Accumulated info log string. Used by `info_setting`.
 1. **depth_to_sel_recfps**: Array mapping depth to selected recording FPS. Used in multi-FPS rendering.
@@ -2236,6 +2237,32 @@ bm.new_transprocess(render_clip_start=100, render_clip_end=500)
 > )
 > ```
 
+### Faster ProRes output (`hw_prores`)
+
+Encodes ProRes (`out_type` 3 / 4 / 6) with the ProRes encoder built into the Mac.
+
+```python
+bm = imgtrans.drawManeuver(videopath, sd=1)
+bm.hw_prores = True         # set this before rendering
+bm.new_transprocess(out_type=bm.OUT_PRORES_422)
+```
+
+| Full render, 4K HDR, vertical slits (M4 Max) | `prores_ks` (default) | `hw_prores = True` |
+|---|---:|---:|
+| Swapping time and space, 3,840 frames | 2.6 min | 1.4 min |
+| `addTrans(3000)` | 1.9 min | 1.1 min |
+
+- **Quality**: on seven kinds of frames made from 4K footage, the result was closer to the original than with `prores_ks` (3–8 dB higher luma PSNR).
+- **Pixel values**: both encoders are lossy, so the values are not identical to those written by `prores_ks`. Color tags, frame counts and timestamps are the same, and the files can be joined with ones written by `prores_ks`.
+- **File size**: from 14% smaller to 28% larger, depending on the footage.
+- **When it cannot be used**: it falls back to `prores_ks` and prints the reason in these cases.
+  - Odd width or height (one pixel at the edge would be cut off)
+  - Macs without a built-in ProRes encoder (such as the base M1)
+  - Sizes the built-in encoder does not accept (on an M4 Max, 23040×2160 works and 23040×4320 does not)
+  - An ffmpeg build without `prores_videotoolbox`
+- For `rendered_npys_to_mov` / `rearrange_wide_video` / `export_segments`, pass `hw_prores=True`.
+- It has no effect on ProRes 4444 with transparency (`overlay_tc_rate(text_only=True)` and `maneuver_2dplot(video_alpha=True)`).
+
 ## `pretransprocess`
 Quickly renders a preview video with `data` thinned to `outnums` frames at 10 fps — for checking the maneuver before a full render. Aborts with an error message when the time coordinates are out of range.
 
@@ -2321,6 +2348,7 @@ Splits the source video into segment group A (forward) and group B (hflip + reve
 - `with_frame_num`(bool, default: `True`): Draw frame numbers.
 - `recfps`(float, default: `480`): Actual recording fps.
 - `export_only`(str, default: `"both"`): `"A"` | `"B"` | `"both"`.
+- `hw_prores`(bool, default: `False`): `True` uses the ProRes encoder built into the Mac.
 
 ```python
 imgtrans.export_segments("src.mp4", "segments/", segment_sec=10, recfps=480)
@@ -2336,6 +2364,7 @@ Unified converter from npy data to a video. Accepts a folder of sep-*.npy files,
 - `images`(ndarray, optional): Pass an in-memory array directly.
 - `per_frame`(bool, default: `False`): One-npy-per-frame layout.
 - `separate_out`(bool, default: `False`): Output one video per sep instead.
+- `hw_prores`(bool, default: `False`): `True` uses the ProRes encoder built into the Mac.
 
 ```python
 imgtrans.rendered_npys_to_mov("out/", npys_path="tmp/", sep_start=1, sep_end=6)
@@ -2349,6 +2378,7 @@ Splits a wide panorama video (W×H) at the center and stacks the halves vertical
 - `roll_offset`(int, default: `0`): Horizontal circular shift in pixels.
 - `sep_start`/`sep_end`(int, optional): Range for npy input.
 - `out_fps`(int, default: `30`) / `out_type`(int, optional): Output settings.
+- `hw_prores`(bool, default: `False`): `True` uses the ProRes encoder built into the Mac.
 
 ### `rendered_mov_to_seq`
 Extracts frames from a rendered video as still images (ffmpeg-based, HDR-color aware).

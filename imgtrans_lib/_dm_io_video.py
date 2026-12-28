@@ -16,6 +16,8 @@ import cv2
 import numpy as np
 
 from ._color import MATRICES
+from ._hw_prores import to_hw_prores
+from ._utils import append_to_logfile
 
 
 class IOVideoMixin:
@@ -105,7 +107,6 @@ class IOVideoMixin:
         cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", pix_fmt,
                "-s:v", f"{width}x{height}", "-r", str(fps), *in_tags, "-i", "-",
                *convert, *codec, *tags(mat, "tv"), out_path]
-        print("FFmpeg CMD:", " ".join(cmd))
         return cmd
 
     def _build_ffmpeg_cmd_legacy(self, out_path: str, width: int, height: int, fps: float, out_type: int, use_yuv_native: bool = False):
@@ -289,7 +290,6 @@ class IOVideoMixin:
         else:
             raise ValueError(f"Unsupported out_type: {out_type}")
 
-        print("FFmpeg CMD:", " ".join(cmd))
         return cmd
     
     def _open_video_sink(self, out_path: str, width: int, height: int, fps: float, out_type: int, use_yuv_native=None):
@@ -305,6 +305,9 @@ class IOVideoMixin:
             print(f"FFmpeg Out (yuv_native={use_yuv_native})")
             # FFmpeg パイプ
             cmd = self._build_ffmpeg_cmd(out_path, width, height, fps, out_type, use_yuv_native=use_yuv_native)
+            if self.hw_prores:
+                cmd = to_hw_prores(cmd, width, height)
+            print("FFmpeg CMD:", " ".join(cmd))
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             self._last_out_path = out_path   # colr remux 用に保存
             return "ffmpeg", proc
@@ -466,8 +469,13 @@ class IOVideoMixin:
                 print(f"⚠️ Failed to close FFmpeg stdin: {e}")
             finally:
                 try:
-                    sink_obj.wait()
-                    print("✅ FFmpeg process finished.")
+                    code = sink_obj.wait()
+                    if code == 0:
+                        print("✅ FFmpeg process finished.")
+                    else:
+                        msg = f"⚠️ ffmpeg がエラーで終わりました (終了コード {code})。書き出した動画は途中で切れている可能性があります。"
+                        print(msg)
+                        append_to_logfile(msg)
                 except Exception as e:
                     print(f"⚠️ FFmpeg wait() failed: {e}")
 

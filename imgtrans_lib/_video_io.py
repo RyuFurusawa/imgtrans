@@ -18,6 +18,7 @@ import numpy as np
 import av
 
 from ._color import MATRICES
+from ._hw_prores import to_hw_prores
 from ._utils import extract_base_string
 
 
@@ -38,7 +39,7 @@ def _rgb_to_yuv_args(sdr, dtype, legacy_color):
 
 def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_end=None,
                          out_type=None, images=None, per_frame=False, separate_out=False,
-                         legacy_color=False):
+                         legacy_color=False, hw_prores=False):
     """
     npy データを動画に変換する統合関数。
     以下のすべてのユースケースに対応:
@@ -74,6 +75,9 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
     legacy_color:
         True → 2026年12月に色を直す前と同じ変換で書く。それより前の版が作った uint16 の npy を
                H.265 (out_type 2 / 5) にするときは True にする (付けないと色がずれる)
+
+    hw_prores:
+        True → ProRes (out_type 3 / 4 / 6) を Mac のハードウェアで書き出す
     """
     # --- out_type 定数 ---
     OT_H264         = 1
@@ -134,7 +138,7 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
             sep_out_dir = out_dir + f"_sep{idx}"
             print(f"\n--- separate_out: {idx+1}/{len(sorted_files)} ---")
             rendered_npys_to_mov(sep_out_dir, npys_path=npy_file, out_fps=out_fps, out_type=out_type,
-                                 legacy_color=legacy_color)
+                                 legacy_color=legacy_color, hw_prores=hw_prores)
         return
 
     # ========================================================
@@ -284,6 +288,8 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
     if use_16bit:
         at = cmd.index("-c:v")
         cmd[at:at] = _rgb_to_yuv_args(out_type in (OT_H265_SDR, OT_PRORES_422_SDR), dtype, legacy_color)
+    if hw_prores:
+        cmd = to_hw_prores(cmd, width, height)
 
     print("FFmpeg CMD:", " ".join(cmd))
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -324,7 +330,7 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
 
 def rearrange_wide_video(output_path, input_path=None, npys_path=None,
                          sep_start=0, sep_end=None,
-                         roll_offset=0, out_fps=30, out_type=None, legacy_color=False):
+                         roll_offset=0, out_fps=30, out_type=None, legacy_color=False, hw_prores=False):
     """
     横長動画（W×H）を中央で分割し上下に再配置して (W//2)×(2H) の動画を生成する。
     入力は動画ファイル(input_path)または sep-*.npy フォルダ(npys_path)のどちらかを指定。
@@ -349,6 +355,7 @@ def rearrange_wide_video(output_path, input_path=None, npys_path=None,
         out_fps     : 出力 fps（デフォルト 30）
         out_type    : 出力コーデック（drawManeuver 定数、None = cv2 mp4v）
         legacy_color: rendered_npys_to_mov と同じ（True = 色を直す前と同じ変換）
+        hw_prores   : rendered_npys_to_mov と同じ（True = ProRes を Mac のハードウェアで書き出す）
     """
     if input_path is None and npys_path is None:
         raise ValueError("input_path か npys_path のどちらかを指定してください")
@@ -516,6 +523,8 @@ def rearrange_wide_video(output_path, input_path=None, npys_path=None,
         if use_16bit:
             at = cmd.index("-c:v")
             cmd[at:at] = _rgb_to_yuv_args(out_type in (OT_H265_SDR, OT_PRORES_422_SDR), npy_dtype, legacy_color)
+        if hw_prores:
+            cmd = to_hw_prores(cmd, out_w, out_h)
 
         print("FFmpeg CMD:", " ".join(cmd))
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -1077,7 +1086,7 @@ def _build_mpf_app2(primary_size, gainmap_size, mpf_offset_in_file=2):
 
 
 
-def export_segments(video_path, out_dir, segment_sec=10, segment_count=None, out_fps=60, with_frame_num=True, recfps=480, export_only="both"):
+def export_segments(video_path, out_dir, segment_sec=10, segment_count=None, out_fps=60, with_frame_num=True, recfps=480, export_only="both", hw_prores=False):
     """ソース映像をA群(順再生)・B群(hflip+逆再生)のセグメントに分割書き出し。
     フレーム番号とタイムコードをオーバーレイ描画する。
     Args:
@@ -1087,6 +1096,7 @@ def export_segments(video_path, out_dir, segment_sec=10, segment_count=None, out
         segment_count: セグメント数（Noneなら映像全体）
         out_fps: 出力fps（デフォルト60）
         with_frame_num: フレーム番号を描画するか
+        hw_prores: rendered_npys_to_mov と同じ（True = ProRes を Mac のハードウェアで書き出す）
     """
     import subprocess, av
     if export_only in ("both", "A"):
@@ -1145,6 +1155,8 @@ def export_segments(video_path, out_dir, segment_sec=10, segment_count=None, out
                      "-s:v", f"{w}x{h}", "-r", str(out_fps), "-i", "-",
                      "-c:v", "prores_ks", "-profile:v", "3",
                      "-pix_fmt", "yuv422p10le", a_path]
+            if hw_prores:
+                a_cmd = to_hw_prores(a_cmd, w, h)
             a_proc = subprocess.Popen(a_cmd, stdin=subprocess.PIPE)
             for j, frm in enumerate(seg_frames):
                 if with_frame_num:
@@ -1170,6 +1182,8 @@ def export_segments(video_path, out_dir, segment_sec=10, segment_count=None, out
                      "-s:v", f"{w}x{h}", "-r", str(out_fps), "-i", "-",
                      "-c:v", "prores_ks", "-profile:v", "3",
                      "-pix_fmt", "yuv422p10le", b_path]
+            if hw_prores:
+                b_cmd = to_hw_prores(b_cmd, w, h)
             b_proc = subprocess.Popen(b_cmd, stdin=subprocess.PIPE)
             for i, frm in enumerate(reversed(seg_frames)):
                 fn_b = seg_frame_nums[len(seg_frames) - 1 - i]
