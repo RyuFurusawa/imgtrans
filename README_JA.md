@@ -514,7 +514,7 @@ Y / Cb / Cr バッファ (numpy uint16 配列, 各プレーン独立)
 **有効条件（自動判定、`_yuv_native_format()`）:**
 - 入力が 10bit 以上（`is_morethan_8bit == True`）で、RGB の素材ではない
 - トランスファー関数の変換が不要（入力と出力が同一、または `force_hdr_mode` 未指定）
-- ProRes 422 / 4444 以外では、素材が 10bit の 4:2:0 か 4:2:2 で、途中経過を `tmp/*.npy` に残さない（`tmp_save` など）
+- 素材が 10bit の 4:2:0 か 4:2:2 で、途中経過を `tmp/*.npy` に残さない（`tmp_save` など）。回転なし・素材 1 本の ProRes 422 / 4444 には、この条件は無い
 
 静止画（`OUT_STILL`）は、出来上がった Y / Cb / Cr を素材のタグの係数で RGB にして保存します。回転メタデータつきの素材と、複数 fps の切り替えにも使います。
 
@@ -547,6 +547,8 @@ bm.legacy_color = True      # レンダリングの前に指定する
 ```
 
 以前の版が作った `tmp/*.npy` を `rendered_npys_to_mov` / `rearrange_wide_video` で H.265 にするときは、`legacy_color=True` を渡してください。
+
+同じ直しで、色のタグが係数の bt709 だけの 10bit 素材（以前の版が `OUT_PRORES_422_SDR` で書き出した映像など）を、SDR として扱うようにしました。以前は出力に PQ の HDR のタグが付いていました。
 
 #### 音声のレンダリング
 映像と同じ軌道データ（`data`）を音に適用する方法は2系統あります。

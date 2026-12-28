@@ -61,8 +61,7 @@ class FrameProcMixin:
         plain_prores = self._is_plain_prores(out_type)
         if self.legacy_color:
             return "yuv422p10le" if plain_prores else None
-        prores = out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444)
-        if self._input_is_rgb() or not prores and (
+        if self._input_is_rgb() or not plain_prores and (
                 keeps_tmp or self.input_pix_fmt not in ("yuv420p10le", "yuv422p10le")):
             return None
         # 静止画など、RGB 経由のときにスリットごとの色差が残っていたものは、4:4:4 にして残す

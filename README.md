@@ -568,7 +568,7 @@ Output Video File (ProRes 422/4444)
 **有効条件（自動判定、`_yuv_native_format()`）:**
 - 入力が 10bit 以上（`is_morethan_8bit == True`）で、RGB の素材ではない
 - トランスファー関数の変換が不要（入力と出力が同一、または `force_hdr_mode` 未指定）
-- ProRes 422 / 4444 以外では、素材が 10bit の 4:2:0 か 4:2:2 で、途中経過を `tmp/*.npy` に残さない（`tmp_save` など）
+- 素材が 10bit の 4:2:0 か 4:2:2 で、途中経過を `tmp/*.npy` に残さない（`tmp_save` など）。回転なし・素材 1 本の ProRes 422 / 4444 には、この条件は無い
 
 静止画（`OUT_STILL`）は、出来上がった Y / Cb / Cr を素材のタグの係数で RGB にして保存します。回転メタデータつきの素材と、複数 fps の切り替えにも使います。
 
@@ -600,6 +600,8 @@ bm.legacy_color = True      # set this before rendering
 ```
 
 When turning `tmp/*.npy` files made by an earlier version into H.265 with `rendered_npys_to_mov` / `rearrange_wide_video`, pass `legacy_color=True`.
+
+The same change makes 10-bit sources that carry only a bt709 matrix tag (for example files that earlier versions wrote with `OUT_PRORES_422_SDR`) be handled as SDR; before, their output was tagged as PQ HDR.
 
 #### Audio Rendering
 There are two ways to apply the same maneuver data (`data`) to sound:

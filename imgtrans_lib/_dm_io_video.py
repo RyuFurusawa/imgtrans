@@ -24,12 +24,15 @@ class IOVideoMixin:
         force_hdr_mode 指定があればそれに従い、None の場合は入力に追従する。
         入力が bt709 (SDR 10bit 含む) の場合は bt709 のまま維持し、
         HDR (PQ/HLG) として誤タグ付けしない。
-        transfer 不明の 10bit 入力は従来通り PQ とみなす。"""
+        transfer 不明の 10bit 入力は、係数が bt709 なら SDR (以前の版が書いた SDR ProRes は
+        係数のタグしか持たない)、それ以外は従来通り PQ とみなす。"""
         if self.force_hdr_mode == "hlg":
             return "bt2020", "arib-std-b67", "bt2020nc"
         if self.force_hdr_mode == "pq":
             return "bt2020", "smpte2084", "bt2020nc"
         in_trc = getattr(self, "input_transfer", None)
+        if in_trc in (None, "unknown") and self.input_colorspace == "bt709" and not self.legacy_color:
+            in_trc = "bt709"
         if in_trc == "arib-std-b67":
             return "bt2020", "arib-std-b67", "bt2020nc"
         if in_trc == "bt709":
