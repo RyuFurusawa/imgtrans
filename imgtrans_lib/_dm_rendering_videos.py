@@ -410,7 +410,7 @@ class VideosRenderingMixin:
                     img_shape = (int(wr_array.shape[1]), eff_width, 3)
                 base_images_frame_num = wr_array.shape[0]//separate_num
                 images_frame_num = base_images_frame_num
-                if s == sep_end_num-1:
+                if s == separate_num-1:  # 端数は全体の最終セグメントのみ（sep_end_num だと部分レンダリングで次区間と重複）
                     images_frame_num +=  wr_array.shape[0] % separate_num
                 
                 print("img-declare",int(s*wr_array.shape[0]/separate_num),"->",int((s+1)*wr_array.shape[0]/separate_num))

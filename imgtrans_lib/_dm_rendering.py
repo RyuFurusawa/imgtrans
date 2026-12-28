@@ -178,7 +178,8 @@ class RenderingMixin:
 
                 # --- 出力画像バッファ確保 ---
                 base_frames = wr_array.shape[0] // separate_num
-                seg_frames = base_frames + (wr_array.shape[0] % separate_num if s == sep_end_num - 1 else 0)
+                # 端数フレームは全体の最終セグメントにだけ付ける（部分レンダリング時に途中の区間へ付くと次区間と重複する）
+                seg_frames = base_frames + (wr_array.shape[0] % separate_num if s == separate_num - 1 else 0)
 
                 if self.scan_direction % 2 == 1:
                     img_shape = (eff_height, int(wr_array.shape[1]), 3)
@@ -904,7 +905,7 @@ class RenderingMixin:
                     img_shape = (int(wr_array.shape[1]), eff_width, 3)
                 base_images_frame_num = wr_array.shape[0]//separate_num
                 images_frame_num = base_images_frame_num
-                if s == sep_end_num-1:
+                if s == separate_num-1:  # 端数は全体の最終セグメントのみ（sep_end_num だと部分レンダリングで次区間と重複）
                     images_frame_num +=  wr_array.shape[0] % separate_num
                 
                 print("img-declare",int(s*wr_array.shape[0]/separate_num),"->",int((s+1)*wr_array.shape[0]/separate_num))
