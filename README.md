@@ -367,7 +367,7 @@ This section describes the complete color conversion pipeline from source video 
 
 ##### Overview
 
-The rendering pipeline has two modes: the **RGB pipeline** (legacy, used for H.265 and HDR transfer conversion) and the **YUV-native pipeline** (default for ProRes 10bit+, bypasses RGB roundtrip for maximum color accuracy). See [YUV-Native Pipeline](#yuv-native-pipeline-rgb-roundtrip-bypass) for details.
+The rendering pipeline has two modes: the **YUV-native pipeline** (default for every 10bit+ source; it never goes through RGB, so colors are kept as they are and rendering is faster) and the **RGB pipeline** (only used when RGB is required, e.g. HLG↔PQ conversion). 8bit sources are read with OpenCV. See [YUV-Native Pipeline](#yuv-native-pipeline-rgb-roundtrip-bypass) for details.
 
 The RGB pipeline involves two separate color space conversions:
 
@@ -406,12 +406,12 @@ For HDR/10bit+ content, frames are read via **PyAV** (not OpenCV):
 ```python
 # imgtrans_lib/_dm_frame_proc.py — PyAV decode path
 pyav_fmt = "rgb48le"  # 16bit per channel RGB
-img = frame.to_ndarray(format=pyav_fmt)
+img = frame_to_ndarray(frame, pyav_fmt, matrix="bt2020nc")  # matrix of the source's colorspace tag
 ```
 
-PyAV internally uses libswscale for the YUV→RGB conversion. The conversion matrix is determined by the source video's embedded color metadata (`color_primaries`, `color_trc`, `colorspace`).
+**The matrix is always passed explicitly.** libswscale, which PyAV uses internally, otherwise converts with BT.601 no matter how the source is tagged, which shifts the colors (especially greens) of BT.709 / BT.2020 sources.
 
-For SDR/8bit content, OpenCV is used instead:
+For SDR/8bit content, OpenCV is used instead. OpenCV always converts with BT.601 as well: for H.264 output it converts back with the same matrix, so the two cancel out, and still images are corrected to the source's matrix when they are saved:
 ```python
 # OpenCV decode path
 self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(minz))
@@ -446,9 +446,7 @@ rgb16 = np.clip(rgb_out * 65535.0, 0, 65535).astype(np.uint16)
 
 The composited RGB frame is piped to FFmpeg via stdin as `rawvideo rgb48le`. FFmpeg performs the final RGB→YUV conversion and encodes to the target codec.
 
-**Critical: input color space metadata must be declared** on the rawvideo input so that FFmpeg uses the correct RGB→YUV conversion matrix. Without this, FFmpeg defaults to BT.709, which produces incorrect colors (especially greens) for BT.2020 content.
-
-The `_build_ffmpeg_cmd` method constructs the FFmpeg command with color metadata on **both input and output sides**:
+**Critical: the conversion matrix is given explicitly here, too.** Without it, FFmpeg uses BT.601 for some output formats and the colors shift. The `_build_ffmpeg_cmd` method sets the matrix with the `scale` filter and the color tags with `-color_*`:
 
 **ProRes 422/4444 output:**
 ```
@@ -458,11 +456,11 @@ ffmpeg -y
   -pix_fmt rgb48le
   -color_primaries bt2020        ← Tells FFmpeg the RGB is BT.2020
   -color_trc smpte2084           ← Transfer function (PQ or HLG)
-  -colorspace bt2020nc           ← YUV conversion matrix to use
   -s:v {width}x{height}
   -r {fps}
   -i -
-  # --- Output side (codec + metadata tags) ---
+  # --- Output side (conversion matrix + codec + metadata tags) ---
+  -vf scale=out_color_matrix=bt2020:out_range=tv
   -c:v prores_ks
   -pix_fmt yuv422p10le
   -profile:v 3                   ← 422 HQ
@@ -482,11 +480,11 @@ ffmpeg -y
   -pix_fmt rgb48le
   -color_primaries bt2020
   -color_trc smpte2084
-  -colorspace bt2020nc
   -s:v {width}x{height}
   -r {fps}
   -i -
   # --- Output side ---
+  -vf scale=out_color_matrix=bt2020:out_range=tv
   -c:v libx265
   -pix_fmt yuv420p10le
   -tag:v hvc1
@@ -494,6 +492,10 @@ ffmpeg -y
     colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:
     master-display=G(13250,34500)B(7500,3000)R(34000,16000)
     WP(15635,16450)L(10000000,50):max-cll=1000,400
+  -color_primaries bt2020
+  -color_trc smpte2084
+  -colorspace bt2020nc
+  -color_range tv
   output.mp4
 ```
 
@@ -502,7 +504,7 @@ ffmpeg -y
 On initialization, `drawManeuver` automatically detects the source video's color metadata via `ffprobe`:
 
 ```python
-self.input_color_primaries  # e.g., "bt2020"
+self.input_primaries        # e.g., "bt2020"
 self.input_transfer         # e.g., "smpte2084" (PQ) or "arib-std-b67" (HLG)
 self.input_colorspace       # e.g., "bt2020nc"
 self.inputmovfps            # e.g., 59.94005994 (from cv2.CAP_PROP_FPS)
@@ -529,7 +531,7 @@ These values determine:
 
 - **ProRes 422 (`OUT_PRORES_422`)** is recommended for archival HDR rendering as it preserves 4:2:2 chroma subsampling, matching typical HDR camera sources.
 - **H.265 (`OUT_H265`)** uses 4:2:0 chroma subsampling, which discards half the chroma resolution compared to 4:2:2. This can cause subtle color differences, especially in saturated greens and reds.
-- **SDR 8bit (`OUT_H264`)** input goes through OpenCV (BGR uint8), not PyAV. The `_write_video_frame` method handles BGR→RGB channel reorder before piping to FFmpeg.
+- **SDR 8bit (`OUT_H264`)** input goes through OpenCV (BGR uint8), not PyAV. The `_write_video_frame` method handles BGR→RGB channel reorder before piping to FFmpeg. 8bit rounding lowers R and B by about 1–2 %, and the output carries no color tags.
 - When the source and output share the same transfer function (e.g., both PQ), **no EOTF/OETF conversion is applied** — the 16bit RGB values pass through unchanged, preserving maximum precision.
 
 ##### YUV-Native Pipeline (RGB Roundtrip Bypass)
@@ -563,21 +565,12 @@ Composited Y / Cb / Cr Frames
 Output Video File (ProRes 422/4444)
 ```
 
-**有効条件（自動判定）:**
-- 入力が 10bit 以上（`is_morethan_8bit == True`）
-- 出力が ProRes 422 または ProRes 4444
+**有効条件（自動判定、`_yuv_native_format()`）:**
+- 入力が 10bit 以上（`is_morethan_8bit == True`）で、RGB の素材ではない
 - トランスファー関数の変換が不要（入力と出力が同一、または `force_hdr_mode` 未指定）
-- PyAV コンテナが利用可能
+- ProRes 422 / 4444 以外では、素材が 10bit の 4:2:0 か 4:2:2 で、途中経過を `tmp/*.npy` に残さない（`tmp_save` など）
 
-```python
-# 判定ロジック（new_transprocess 内）
-use_yuv_native = (
-    self.is_morethan_8bit
-    and out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444)
-    and _hdr_mode_matches
-    and self.container is not None
-)
-```
+静止画（`OUT_STILL`）は、出来上がった Y / Cb / Cr を素材のタグの係数で RGB にして保存します。回転メタデータつきの素材と、複数 fps の切り替えにも使います。
 
 **改善効果:**
 | 指標 | RGB パス (従来) | YUV-native パス |
@@ -588,15 +581,25 @@ use_yuv_native = (
 
 **制限事項:**
 - `force_hdr_mode` で HLG↔PQ 変換を行う場合、EOTF/OETF 処理に RGB 空間が必要なため、従来の RGB パイプラインにフォールバックします。
-- H.265 出力（`OUT_H265`）は現在 RGB パスのみ対応です。H.265 では入力側の色メタデータ指定で正しい色行列が使用されるため、実用上の色精度は十分です。
+- `surfaceTransprocess` は RGB パイプラインを使います（係数を明示するので色はずれません）。
 - SDR 8bit 入力（OpenCV パス）には適用されません。
 
 **関連メソッド:**
-- `_process_frame_yuv()` — YUV空間でのスリットスキャン処理
-- `_process_frame_vertical_yuv_jit()` / `_process_frame_horizontal_yuv_jit()` — Numba JIT 高速化カーネル
-- `_render_images_to_sink_yuv()` — YUV バッファの動画出力
+- `_yuv_native_format()` — どちらのパイプラインを使うかの判定
+- `SlitWriter`（`_slit_writer.py`）— 読み込んだコマからスリットを抜き出して出力バッファへ書き写す
 - `_build_ffmpeg_cmd(use_yuv_native=True)` — yuv422p10le 入力の FFmpeg コマンド構築
 - `_write_video_frame(use_yuv_native=True)` — Y/Cb/Cr プレーンの書き出し
+
+##### Rendering with the previous colors (`legacy_color`)
+
+In December 2026 a color shift (up to 9–12 % on color patches, mostly in greens) was fixed for still images, `OUT_PRORES_422_SDR`, `OUT_H265_HW`, multi-fps rendering and sources with rotation metadata. To continue or replace parts of a video rendered before that, the previous colors can still be produced:
+
+```python
+bm = imgtrans.drawManeuver(videopath, sd=1)
+bm.legacy_color = True      # set this before rendering
+```
+
+When turning `tmp/*.npy` files made by an earlier version into H.265 with `rendered_npys_to_mov` / `rearrange_wide_video`, pass `legacy_color=True`.
 
 #### Audio Rendering
 There are two ways to apply the same maneuver data (`data`) to sound:
@@ -950,6 +953,7 @@ The class initialization method takes the attributes of the video path, scan dir
 1. **is_morethan_8bit**: Boolean flag indicating HDR/high-bit-depth input (bit depth > 8, or a PQ/HLG transfer function). When True, rendering takes approximately 2.6x longer. Detected automatically.
 1. **is_sdr10bit**: Boolean flag indicating SDR 10bit input (BT.709 transfer with bit depth > 8). Detected automatically.
 1. **force_hdr_mode**: Force specific HDR output mode. `None` = follow input, `"hlg"` = force HLG, `"pq"` = force PQ.
+1. **legacy_color**: When `True`, renders with the colors used before the color fix of December 2026 (default `False`). See [Rendering with the previous colors](#rendering-with-the-previous-colors-legacy_color).
 1. **log**: Accumulated maneuver operation log string. Built up by each method call for output filename generation.
 1. **infolog**: Accumulated info log string. Used by `info_setting`.
 1. **depth_to_sel_recfps**: Array mapping depth to selected recording FPS. Used in multi-FPS rendering.

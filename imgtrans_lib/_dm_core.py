@@ -17,6 +17,7 @@ from datetime import datetime
 import cv2
 import numpy as np
 
+from ._color import redo_bt601_rgb
 from ._utils import addmovfile, returnfps, append_to_logfile
 
 
@@ -293,11 +294,16 @@ class CoreMixin:
         self.input_primaries   = None
         self.input_transfer    = None
         self.input_colorspace  = None
+        self.input_color_range = None
         self.input_rotation    = 0   # Display Matrix 回転角 (iPhone縦位置撮影 = -90 等)
         self.is_morethan_8bit  = False #HDRの場合およそ2.6倍の時間がかかる。
         self.force_hdr_mode = None  # ← 入力に従う（HLGならHLG, PQならPQ）
         # self.force_hdr_mode = "hlg" # ← 強制的にHLG出力
         # self.force_hdr_mode = "pq"  # ← 強制的にPQ出力
+        # True にすると、2026年12月に直す前の色で書き出す。以前の版で書き出した映像の続きや
+        # 差し替えを作るとき用 (静止画・out_type 6 / 7・複数 fps・回転つき素材の色が、
+        # 素材と 9〜12% ずれる)。
+        self.legacy_color = False
 
         # 入力動画のピクセルフォーマット/ビット深度/HDR 推定
         self._detect_input_format()
@@ -328,7 +334,7 @@ class CoreMixin:
     #added 2025 9/19 for appling HDR out
     def _detect_input_format(self):
         """
-        ffprobe を使って入力ストリームの pix_fmt / color_primaries / color_transfer / colorspace を取得し、
+        ffprobe を使って入力ストリームの pix_fmt と色のタグ (primaries / transfer / 係数 / レンジ) を取得し、
         self.input_bit_depth / self.is_morethan_8bit などを推定する。
         ffprobe 不在や解析不能時は 8bit SDR とみなす。
         """
@@ -336,7 +342,7 @@ class CoreMixin:
             cmd = [
                 "ffprobe", "-v", "error",
                 "-select_streams", "v:0",
-                "-show_entries", "stream=pix_fmt,color_primaries,color_transfer,colorspace:stream_side_data_list",
+                "-show_entries", "stream=pix_fmt,color_primaries,color_transfer,color_space,color_range:stream_side_data_list",
                 "-of", "json",
                 self.VIDEO_PATH
             ]
@@ -347,7 +353,8 @@ class CoreMixin:
             self.input_pix_fmt    = st.get("pix_fmt")
             self.input_primaries  = st.get("color_primaries")
             self.input_transfer   = st.get("color_transfer")
-            self.input_colorspace = st.get("colorspace")
+            self.input_colorspace = st.get("color_space")
+            self.input_color_range = st.get("color_range")
 
             # Display Matrix の回転角 (縦位置撮影のスマホ動画等)。
             # OpenCV は自動適用するが PyAV は適用しないため、PyAV デコード時に
@@ -409,6 +416,9 @@ class CoreMixin:
         対応形式: PNG (cICP), TIFF (sips ICC), その他 (cv2のみ)
         rgb_array: np.uint8 or np.uint16, shape (H, W, 3), RGB順
         """
+        if rgb_array.dtype == np.uint8 and self.cap is not None and not self.legacy_color:
+            # OpenCV は素材のタグに関係なく BT.601 の係数で RGB にするので、本来の係数に直す
+            rgb_array = redo_bt601_rgb(rgb_array, self._input_matrix())
         transfer = getattr(self, "input_transfer", None)
         is_hdr = transfer in ("smpte2084", "arib-std-b67")
         lower_name = img_name.lower()

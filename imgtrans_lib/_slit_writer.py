@@ -5,19 +5,21 @@ new_transprocess / videos_transprocess の読み込みループから使う。
     writer = SlitWriter(frame_map, wr_arrays, scan_direction, rgb=images)
     for z, frame in ...:              # z の小さい順
         slits += writer.add(z, frame)
-    writer.flush()                    # 最後に必ず呼ぶ
+    writer.finish()                   # 最後に必ず呼ぶ
 
 時間と空間を入れ替える軌道 (addTrans など) では、1 コマの中の 1 列ずつが数千枚の出力へ
 散らばる。1 コマ読むたびに直接書くと、毎回数千の離れた場所を触ることになり、復号より
 書き写しの方が重くなる。そこで縦スキャンでは数コマぶんを小さな作業領域にためて、
 出力の並び順にまとめて書く。書かれる値は 1 コマずつ書いたときと同じ。
 """
+from functools import partial
+
 import numpy as np
 
 from ._jit_kernels import (
     _HAS_NUMBA,
-    _rgb_columns, _rgb_rows, _scatter_plane, _scatter_rgb,
-    _yuv_columns, _yuv_rows,
+    _rgb_columns, _rgb_rows, _scatter_mean, _scatter_plane, _scatter_rgb,
+    _yuv_columns, _yuv_columns_rot, _yuv_rows, _yuv_rows_rot,
 )
 
 
@@ -25,14 +27,17 @@ class SlitWriter:
     BLOCK = 8   # まとめて書くコマ数。4K の 4:2:2 で作業領域は最大 270 MB
 
     def __init__(self, frame_map, wr_arrays, scan_direction, rgb=None, yuv=None,
-                 slit_step=1, gap=0):
+                 slit_step=1, gap=0, rotation=0, mean_chroma=False):
         """
         frame_map : _build_frame_map() の戻り値 {z: (i_arr, p_arr)}
         wr_arrays : (出力枚, スリット, [参照座標, z])。frame_map を作ったのと同じ配列
-        rgb       : 出力バッファ (枚, 高さ, 幅, 3)。add() には RGB の ndarray を渡す
-        yuv       : 出力バッファ (Y, Cb, Cr)。4:2:2 なので Cb / Cr の幅は半分。
+        rgb       : 出力バッファ (枚, 高さ, 幅, 3)。add() には向きを直した RGB の ndarray を渡す
+        yuv       : 出力バッファ (Y, Cb, Cr)。Cb / Cr の幅は Y の半分 (4:2:2) か、同じ (4:4:4)。
                     add() には av.VideoFrame を渡す
         gap       : 出力の枚数方向のずれ (複数 fps で区間の途中から書くとき)
+        rotation  : 素材の回転メタデータ (度)。yuv のときだけ使う
+        mean_chroma : 縦スキャンの 4:2:2 では隣り合う 2 スリットが 1 つの色差を分け合う。
+                    True なら 2 本の平均、False なら後に書いた方の値にする
         """
         self.frame_map = frame_map
         self.coords = wr_arrays[:, :, 0]
@@ -42,6 +47,11 @@ class SlitWriter:
         self.yuv = yuv
         self.step = slit_step
         self.gap = gap
+        self.turns = int(rotation / 90) % 4     # 反時計回りに 90 度を何回か
+        self.half = yuv is not None and yuv[1].shape[2] != yuv[0].shape[2]
+        self._written = None    # mean_chroma 用: 色差を 1 度書いた場所
+        if mean_chroma and self.half and self.vertical:
+            self._written = np.zeros(yuv[1].shape[0] * yuv[1].shape[2], dtype=bool)
         self._pending = []      # [(素材, 出力枚, 出力位置, 参照座標), ...]
         self._work = {}
 
@@ -51,60 +61,99 @@ class SlitWriter:
         if entry is None:
             return 0
         i, p = entry
-        src = frame if self.rgb is not None else _planes(frame)
-        limit = src.shape if self.rgb is not None else (frame.height, frame.width)
-        x = _in_range(self.coords[i, p], limit[1 if self.vertical else 0])
+        src = frame if self.rgb is not None else _planes(frame, self.turns)
+        height, width = (frame if self.rgb is not None else src[0]).shape[:2]
+        x = _in_range(self.coords[i, p], width if self.vertical else height)
         i = i + self.gap
-        if not _HAS_NUMBA:
-            self._copy_numpy(src, i, p, x)
-        elif self.vertical:
+        if self.vertical:
             self._pending.append((src, i, p, x))
             if len(self._pending) >= self.BLOCK:
                 self.flush()
+        elif not _HAS_NUMBA:
+            self._rows_numpy(src, i, p, x)
         elif self.rgb is not None:
             _rgb_rows(src, self.step, x, i, p, self.rgb)
         else:
-            _yuv_rows(*src, self.step, x, i, p, *self.yuv, True)
+            rows = _yuv_rows_rot if self.turns % 2 else _yuv_rows
+            rows(*src, self.step, x, i, p, *self.yuv, self.half)
         return len(i)
 
+    def finish(self, missing=()):
+        """ためているコマを書き出す。
+
+        missing : 読み込めなかったコマの番号。YUV のバッファは 0 のままだと緑になるので、
+                  そのスリットを黒にする (RGB は 0 が黒なので何もしない)"""
+        self.flush()
+        if self.yuv is None:
+            return
+        for z in missing:
+            i, p = self.frame_map[z]
+            i = i + self.gap
+            for plane, black in zip(self.yuv, (64, 512, 512)):
+                if self.vertical:
+                    at = (i, slice(None), p // 2 if self.half and black == 512 else p)
+                else:
+                    at = (i, p)
+                old = plane[at]
+                plane[at] = np.where(old == 0, black, old)  # 色差は隣のスリットが書いた値を残す
+
     def flush(self):
-        """ためているコマを書き出す。"""
+        """縦スキャンでためているコマを、出力バッファへ書く。"""
         if not self._pending:
             return
         pending, self._pending = self._pending, []
-        i = np.concatenate([q[1] for q in pending]).astype(np.int64)
-        p = np.concatenate([q[2] for q in pending]).astype(np.int64)
-        x = np.concatenate([q[3] for q in pending]).astype(np.int64)
+        i, p, x = (np.concatenate([q[k] for q in pending]).astype(np.int64) for k in (1, 2, 3))
         e = np.repeat(np.arange(len(pending)), [len(q[1]) for q in pending])
-
         order = np.argsort(i * self.n_slits + p, kind="stable")
         i, p, x, e = i[order], p[order], x[order], e[order]
         x0 = int(x.min()) & ~1
         x1 = int(x.max()) + 1
 
         if self.rgb is not None:
+            read, scatter = (_rgb_columns, _scatter_rgb) if _HAS_NUMBA else \
+                (_rgb_columns_numpy, _scatter_numpy)
             ring = self._workspace("rgb", (len(pending), self.rgb.shape[1], x1 - x0, 3),
                                    self.rgb.dtype)
             for k, (img, *_) in enumerate(pending):
-                _rgb_columns(img, self.step, x0, x1, ring[k])
-            _scatter_rgb(ring, e, x - x0, i, p, self.rgb)
+                read(img, self.step, x0, x1, ring[k])
+            scatter(ring, e, x - x0, i, p, self.rgb)
             return
+
+        # 作業領域の色差は、素材と同じく横が半分。ただし 90/270 度回っている素材では、
+        # 表示の横方向が素材の縦方向になるので、1 列に 1 つある
+        turned = self.turns % 2 == 1
+        cx = x - x0 if turned else x // 2 - x0 // 2
+        chroma_width = x1 - x0 if turned else (x1 + 1) // 2 - x0 // 2
+        if _HAS_NUMBA:
+            read = _yuv_columns_rot if turned else _yuv_columns
+            scatter, mean = _scatter_plane, _scatter_mean
+        else:
+            read = partial(_yuv_columns_numpy, turned)
+            scatter, mean = _scatter_numpy, _scatter_mean_numpy
 
         img_y, img_cb, img_cr = self.yuv
         rows = img_y.shape[1]
         ry = self._workspace("y", (len(pending), rows, x1 - x0))
-        rb, rr = (self._workspace(c, (len(pending), rows, (x1 + 1) // 2 - x0 // 2))
-                  for c in ("cb", "cr"))
+        rb, rr = (self._workspace(c, (len(pending), rows, chroma_width)) for c in ("cb", "cr"))
         for k, (planes, *_) in enumerate(pending):
-            _yuv_columns(*planes, self.step, x0, x1, ry[k], rb[k], rr[k])
-        _scatter_plane(ry, e, x - x0, i, p, img_y)
+            read(*planes, self.step, x0, x1, ry[k], rb[k], rr[k])
+        scatter(ry, e, x - x0, i, p, img_y)
 
-        # 4:2:2 の色差は隣り合う 2 スリットで 1 つ。1 コマずつ書くときと同じく、
-        # 後のコマ (同じコマなら右のスリット) の値を残す
-        keep = _last_of_pair(i, p, e)
-        i, p, x, e = i[keep], p[keep] // 2, x[keep] // 2 - x0 // 2, e[keep]
-        _scatter_plane(rb, e, x, i, p, img_cb)
-        _scatter_plane(rr, e, x, i, p, img_cr)
+        # 色差: 4:4:4 ならスリットごとに 1 つ。4:2:2 なら隣り合う 2 スリットで 1 つ
+        if not self.half:
+            q, writes = p, [(slice(None), scatter)]
+        elif self._written is None:
+            q, writes = p // 2, [(_last_of_pair(i, p, e), scatter)]
+        else:
+            q = p // 2
+            place = i * img_cb.shape[2] + q
+            second = self._written[place]
+            second[1:] |= place[1:] == place[:-1]
+            self._written[place] = True
+            writes = [(~second, scatter), (second, mean)]
+        for sel, put in writes:
+            for ring, out in ((rb, img_cb), (rr, img_cr)):
+                put(ring, e[sel], cx[sel], i[sel], q[sel], out)
 
     def _workspace(self, name, shape, dtype=np.uint16):
         """作業領域。毎回確保し直すとページの割り当てが重いので使い回す。"""
@@ -114,41 +163,40 @@ class SlitWriter:
             buf = self._work[name] = np.empty(n, dtype=dtype)
         return buf[:n].reshape(shape)
 
-    def _copy_numpy(self, src, i, p, x):
-        """Numba が無いときの書き写し。"""
-        st = self.step
+    def _rows_numpy(self, src, i, p, y):
+        """Numba が無いときの、横スキャンの書き写し。"""
         if self.rgb is not None:
-            if self.vertical:
-                rows = np.arange(self.rgb.shape[1]) * st
-                for k in range(len(i)):
-                    self.rgb[i[k], :, p[k]] = src[rows, x[k]]
-            else:
-                self.rgb[i, p] = src[x][:, np.arange(self.rgb.shape[2]) * st]
+            self.rgb[i, p] = src[y][:, np.arange(self.rgb.shape[2]) * self.step]
             return
-        y, cb, cr, c420 = src
+        luma, cb, cr, c420 = src
         img_y, img_cb, img_cr = self.yuv
-        if self.vertical:
-            rows = np.arange(img_y.shape[1]) * st
-            a, b = _chroma_rows(rows, cb.shape[0], c420)
-            for k in range(len(i)):
-                img_y[i[k], :, p[k]] = y[rows, x[k]]
-                for out, c in ((img_cb, cb), (img_cr, cr)):
-                    out[i[k], :, p[k] // 2] = _blend(c[a, x[k] // 2], c[b, x[k] // 2])
-        else:
-            a, b = _chroma_rows(x, cb.shape[0], c420)
-            cols = np.arange(img_cb.shape[2]) * st
-            img_y[i, p] = y[x][:, np.arange(img_y.shape[2]) * st]
-            for out, c in ((img_cb, cb), (img_cr, cr)):
-                out[i, p] = _blend(c[a][:, cols], c[b][:, cols])
+        w, wc = img_y.shape[2], img_cb.shape[2]
+        cols = np.arange(w) * self.step
+        img_y[i, p] = luma[y][:, cols]
+        for c, out in ((cb, img_cb), (cr, img_cr)):
+            if self.turns % 2 == 0:
+                out[i, p] = _chroma_numpy(c, y, cols[:wc] * 2 if self.half else cols, c420, False)
+                continue
+            value = _chroma_numpy(c, y, cols, c420, True)
+            if self.half:
+                value = _mean(value[:, ::2], value[:, np.minimum(np.arange(wc) * 2 + 1, w - 1)])
+            out[i, p] = value
 
 
-def _planes(frame):
-    """av.VideoFrame → (Y, Cb, Cr, 色差が縦も半分か)。10bit 4:2:0 / 4:2:2 はそのまま読む"""
+def _planes(frame, turns=0):
+    """av.VideoFrame → (Y, Cb, Cr, 色差が素材の縦方向にも半分か)
+
+    10bit 4:2:0 / 4:2:2 はコピーせずそのまま読む。turns が 0 でなければ、
+    画素を動かさずに、表示の向きで見えるビューにする。"""
     c420 = frame.format.name == "yuv420p10le" and frame.height % 2 == 0
     if not c420 and frame.format.name != "yuv422p10le":
         frame = frame.reformat(format="yuv422p10le")
     y, cb, cr = (np.frombuffer(pl, dtype=np.uint16).reshape(pl.height, pl.line_size // 2)
                  for pl in frame.planes[:3])
+    half = (frame.width + 1) // 2
+    y, cb, cr = y[:, :frame.width], cb[:, :half], cr[:, :half]
+    if turns:
+        y, cb, cr = (np.rot90(a, turns) for a in (y, cb, cr))
     return y, cb, cr, c420
 
 
@@ -169,13 +217,38 @@ def _last_of_pair(i, p, e):
     return keep
 
 
-def _chroma_rows(v, n, c420):
-    """_jit_kernels._chroma_pair の NumPy 版"""
-    if not c420:
-        return v, v
-    k = v // 2
-    return k, np.clip(np.where(v % 2 == 1, k + 1, k - 1), 0, n - 1)
+# ---- Numba が無いときの代わり (_jit_kernels の対応する関数と同じ値になる) ----
+
+def _mean(a, b):
+    return ((a.astype(np.uint32) + b + 1) >> 1).astype(np.uint16)
 
 
-def _blend(near, far):
-    return ((3 * near.astype(np.uint32) + far + 2) >> 2).astype(np.uint16)
+def _chroma_numpy(c, rows, cols, c420, turned):
+    """表示の rows 行 × cols 列の色差。turned: 90/270 度回っている素材か"""
+    along, across, axis = (cols, rows // 2, 1) if turned else (rows, cols // 2, 0)
+    near = far = along
+    if c420:
+        near = along // 2
+        far = np.clip(np.where(along % 2 == 1, near + 1, near - 1), 0, c.shape[axis] - 1)
+    a, b = (c[np.ix_(across, v)] if turned else c[np.ix_(v, across)] for v in (near, far))
+    return ((3 * a.astype(np.uint32) + b + 2) >> 2).astype(np.uint16)
+
+
+def _rgb_columns_numpy(img, step, x0, x1, ring):
+    ring[:] = img[np.arange(ring.shape[0]) * step, x0:x1]
+
+
+def _yuv_columns_numpy(turned, y, cb, cr, c420, step, x0, x1, ry, rb, rr):
+    rows = np.arange(ry.shape[0]) * step
+    cols = np.arange(x0, x1, 1 if turned else 2)
+    ry[:] = y[rows, x0:x1]
+    for c, ring in ((cb, rb), (cr, rr)):
+        ring[:] = _chroma_numpy(c, rows, cols, c420, turned)
+
+
+def _scatter_numpy(ring, e, x, i, p, out):
+    out[i, :, p] = ring[e, :, x]
+
+
+def _scatter_mean_numpy(ring, e, x, i, p, out):
+    out[i, :, p] = _mean(out[i, :, p], ring[e, :, x])

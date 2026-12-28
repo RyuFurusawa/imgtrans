@@ -21,7 +21,6 @@ import av
 
 from .hdr_io import oetf_from_scene_linear
 
-from ._slit_writer import SlitWriter
 from ._utils import append_to_logfile, frame_to_ndarray, probe_video_rotation, returnfps
 
 
@@ -745,8 +744,11 @@ class RenderingMixin:
 
         if render_clip_end == None : render_clip_end = self.data.shape[0]
         render_range =render_clip_end-render_clip_start
+        # 途中経過を tmp/*.npy に残す (または tmp から組み立てる) 書き出しか
+        keeps_tmp = (out_type != 0 and self.sepVideoOut == 0
+                     and (tmp_save or tmp_para_images or render_mode not in (0, 1)))
         file_size_bytes = (render_range*(self.slit_length//slit_step)*(self.data.shape[1]//scan_step)
-                           * self._buffer_bytes_per_pixel(out_type))
+                           * self._buffer_bytes_per_pixel(self._yuv_native_format(out_type, keeps_tmp, xy_trans_out)))
         # Convert the file size to megabytes (1 MB = 1024 * 1024 bytes)
         file_size_megabytes = file_size_bytes / (1024 * 1024)
         if separate_num == None :
@@ -827,8 +829,10 @@ class RenderingMixin:
         # HDR 対応 / PyAV選択ここまで
 
         # === YUV-native パイプライン判定 ===
-        # HDR 10bit + ProRes + 同一トランスファー → RGB変換を回避し色精度を維持
-        use_yuv_native = self._can_use_yuv_native(out_type) and self.container is not None
+        # 10bit 素材は、転送特性の変換 (force_hdr_mode) が要らないかぎり RGB に変換しない。
+        # use_yuv_native は出力バッファの pix_fmt。RGB を経由するなら None
+        use_yuv_native = self._yuv_native_format(out_type, keeps_tmp, xy_trans_out) \
+            if self.container is not None else None
         if use_yuv_native:
             print("🎨 YUV-native pipeline: ON (RGB変換スキップ、色精度最大)")
         else:
@@ -844,7 +848,7 @@ class RenderingMixin:
         use_col_rgb = False
         if (col_rgb is not False
                 and not use_yuv_native
-                and self.is_morethan_8bit
+                and self.is_morethan_8bit and not self._input_is_rgb()
                 and self.container is not None       # PyAVが必要
                 and getattr(self, "input_rotation", 0) == 0  # 回転はRGB経由で適用
                 and len(self.depth_to_sel_recfps) == 0):     # 複数fpsパスは対象外
@@ -862,11 +866,7 @@ class RenderingMixin:
         # 空き容量が足りないと np.save が失速/失敗して止まる)。
         # tmp を残す必要がない通常レンダリングでは、最初のセグメントでシンクを
         # 開き、各セグメントを計算後すぐ書き込む (ディスク消費 = 最終動画のみ)。
-        stream_single = (
-            self.sepVideoOut == 0 and out_type != 0
-            and not tmp_save and not tmp_para_images
-            and render_mode in (0, 1)
-        )
+        stream_single = self.sepVideoOut == 0 and out_type != 0 and not keeps_tmp
         if stream_single and separate_num > 1:
             print(f"📼 streaming single-sink: ON "
                   f"(tmp退避なしで {separate_num} セグメントを逐次書き込み)")
@@ -894,22 +894,12 @@ class RenderingMixin:
                 image_dtype = np.uint16 if self.is_morethan_8bit else np.uint8
                 if use_yuv_native:
                     # YUV-native: Y/Cb/Crプレーン別バッファ（RGB変換なし）
-                    n_slits = int(wr_array.shape[1])
-                    if self.scan_direction % 2 == 1:
-                        # vertical scan: (F, H, slits)
-                        img_y  = np.zeros((images_frame_num, eff_height, n_slits), dtype=np.uint16)
-                        img_cb = np.zeros((images_frame_num, eff_height, (n_slits + 1) // 2), dtype=np.uint16)
-                        img_cr = np.zeros((images_frame_num, eff_height, (n_slits + 1) // 2), dtype=np.uint16)
-                    else:
-                        # horizontal scan: (F, slits, W)
-                        img_y  = np.zeros((images_frame_num, n_slits, eff_width), dtype=np.uint16)
-                        img_cb = np.zeros((images_frame_num, n_slits, eff_width // 2), dtype=np.uint16)
-                        img_cr = np.zeros((images_frame_num, n_slits, eff_width // 2), dtype=np.uint16)
+                    yuv = img_y, img_cb, img_cr = self._yuv_buffers(images_frame_num, *img_shape[:2], use_yuv_native)
                     images = None  # RGBバッファは使わない
-                    print(f"YUV buffers: Y={img_y.shape}, Cb={img_cb.shape}, Cr={img_cr.shape}")
+                    print(f"YUV buffers ({use_yuv_native}): Y={img_y.shape}, Cb={img_cb.shape}, Cr={img_cr.shape}")
                 else:
                     images = np.zeros((images_frame_num, *img_shape), dtype=image_dtype)
-                    img_y = img_cb = img_cr = None
+                    yuv = img_y = img_cb = img_cr = None
                 print("images.dtype =", image_dtype, img_shape if not use_yuv_native else "YUV-native")
 
                 seq_read_s=int(s*base_images_frame_num)
@@ -1113,8 +1103,8 @@ class RenderingMixin:
                                     Interval=0
                                     wr_arrays = wr_array[range_start:range_end]
                                     frame_map = self._build_frame_map(wr_arrays, fps_scale)
-                                    writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
-                                                        rgb=images, slit_step=slit_step, gap=indices[0])
+                                    writer = self._slit_writer(frame_map, wr_arrays, images, None, out_type,
+                                                               slit_step, gap=indices[0])
                                     for num in range(int(minz), int(maxz) + 1):
                                         if num not in frame_map:
                                             if not self.cap.grab():
@@ -1136,20 +1126,20 @@ class RenderingMixin:
                                             color_code="33",
                                             suffix=f"frame={num} slits={slitscounter}/{totalslits}"
                                         )
-                                    writer.flush()
+                                    writer.finish()
                                     print("\r")
                                 else : 
                                      # === PyAV読み込み（HDR or use_pyav） ===
                                     pyav_fmt = "rgb24" if (use_pyav and not self.is_morethan_8bit) else "rgb48le"
-                                    print(f"PyAV処理 (format={pyav_fmt})")
+                                    print(f"PyAV処理 (format={use_yuv_native or pyav_fmt})")
                                     sstime = time.time()
                                     Interval=0
                                     wr_arrays = wr_array[range_start:range_end]
                                     frame_map = self._build_frame_map(wr_arrays, fps_scale)
                                     needed_frames = set(frame_map)
-                                    writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
-                                                        rgb=images, slit_step=slit_step, gap=indices[0])
-                                    print(images.shape,len(needed_frames))
+                                    writer = self._slit_writer(frame_map, wr_arrays, images, yuv, out_type,
+                                                               slit_step, gap=indices[0])
+                                    print("needed frames", len(needed_frames))
                                     
                                     start_time_sec = minz / fps #秒数単位に戻す
                                     start_pts = int(start_time_sec / self.stream.time_base)
@@ -1169,10 +1159,10 @@ class RenderingMixin:
                                             continue
                                         # print("ffmpeg streamline")
 
-                                        img = frame_to_ndarray(frame, pyav_fmt,
-                                                               rotation=getattr(self, "_active_rotation",
-                                                                                getattr(self, "input_rotation", 0)))
-                                        slitscounter += writer.add(frame_index, img)
+                                        if not use_yuv_native:
+                                            frame = frame_to_ndarray(frame, pyav_fmt, rotation=self._active_rotation,
+                                                                     matrix=self._rgb_matrix())
+                                        slitscounter += writer.add(frame_index, frame)
 
                                         # --- 進捗表示 ---
                                         if slitscounter >= next_update:
@@ -1188,7 +1178,7 @@ class RenderingMixin:
                                         needed_frames.remove(frame_index)
                                         if not needed_frames:
                                             break
-                                    writer.flush()
+                                    writer.finish(() if self.legacy_color else needed_frames)
                                     lbstime = time.time()
                                     Interval=lbstime-sstime
 
@@ -1306,8 +1296,7 @@ class RenderingMixin:
                             # --- 事前マップ作成 ---
                             frame_map = self._build_frame_map(wr_arrays)
                             needed_frames = set(frame_map)
-                            writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
-                                                rgb=images, slit_step=slit_step)
+                            writer = self._slit_writer(frame_map, wr_arrays, images, None, out_type, slit_step)
                             # 開始位置へ1回だけシーク、以降は連続read（seekループ回避）
                             self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(minz))
                             num = int(minz)
@@ -1335,7 +1324,7 @@ class RenderingMixin:
                                     if not needed_frames:
                                         break
                                 num += 1
-                            writer.flush()
+                            writer.finish()
                             #         lbstime = time.time()
                             #         Interval=lbstime-sstime
                             #         if out_type != 0 and self.sepVideoOut != 1 and separate_num == 1:
@@ -1405,23 +1394,14 @@ class RenderingMixin:
                             # del images
                         else:
                             # === PyAV読み込み（HDR 10bit以上 or use_pyav=True） ===
-                            if use_yuv_native:
-                                print(f"PyAV処理 (YUV-native yuv422p10le)", inspect.currentframe().f_lineno)
-                            else:
-                                pyav_fmt = "rgb24" if (use_pyav and not self.is_morethan_8bit) else "rgb48le"
-                                print(f"PyAV処理 (format={pyav_fmt})", inspect.currentframe().f_lineno)
+                            pyav_fmt = "rgb24" if (use_pyav and not self.is_morethan_8bit) else "rgb48le"
+                            print(f"PyAV処理 (format={use_yuv_native or pyav_fmt})", inspect.currentframe().f_lineno)
                             sstime = time.time()
                             Interval=0
                             wr_arrays = wr_array[seq_read_s:seq_read_e]
                             frame_map = self._build_frame_map(wr_arrays)
                             needed_frames = set(frame_map)
-                            writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
-                                                rgb=images, slit_step=slit_step,
-                                                yuv=(img_y, img_cb, img_cr) if use_yuv_native else None)
-                            if use_yuv_native:
-                                print(f"Y={img_y.shape}, Cb={img_cb.shape}, Cr={img_cr.shape}")
-                            else:
-                                print(images.shape)
+                            writer = self._slit_writer(frame_map, wr_arrays, images, yuv, out_type, slit_step)
 
                             start_time_sec = num / self.inputmovfps # self.recfpsは使わずに、入力動画フォーマットに依存させる
                             start_pts = int(start_time_sec / self.stream.time_base)
@@ -1450,9 +1430,8 @@ class RenderingMixin:
                                         slit_step=slit_step,
                                     )
                                 else:
-                                    img = frame_to_ndarray(frame, pyav_fmt,
-                                                           rotation=getattr(self, "_active_rotation",
-                                                                            getattr(self, "input_rotation", 0)))
+                                    img = frame_to_ndarray(frame, pyav_fmt, rotation=self._active_rotation,
+                                                           matrix=self._rgb_matrix())
                                     processed = writer.add(frame_index, img)
                                 slitscounter += processed
 
@@ -1470,7 +1449,7 @@ class RenderingMixin:
                                 needed_frames.remove(frame_index)
                                 if not needed_frames:
                                     break
-                            writer.flush()
+                            writer.finish(() if self.legacy_color else needed_frames)
                             lbstime = time.time()
                             Interval=lbstime-sstime
 
@@ -1537,7 +1516,7 @@ class RenderingMixin:
                                 wstime = time.time()
                                 if out_type == 0 :
                                     img_name="img/"+videostr+"_"+str(i)+"p"+self.imgtype
-                                    self._save_image_with_profile(img_name, images[i])  # PNG, TIFならOK
+                                    self._save_image_with_profile(img_name, self._still_rgb(images, yuv, i))  # PNG, TIFならOK
                                 else :
                                     #HDR対応
                                     if use_yuv_native:
@@ -1558,7 +1537,7 @@ class RenderingMixin:
                                 wstime = time.time()
                                 if out_type == 0 :
                                     img_name="img/"+videostr+"_"+str(i)+"p"+self.imgtype
-                                    self._save_image_with_profile(img_name, images[i])  # PNG, TIFならOK
+                                    self._save_image_with_profile(img_name, self._still_rgb(images, yuv, i))  # PNG, TIFならOK
                                 else :
                                     #HDR対応
                                     if use_yuv_native:
@@ -1605,7 +1584,7 @@ class RenderingMixin:
                                 wstime = time.time()
                                 if out_type == 0 :
                                     img_name="img/"+self.ORG_NAME+"_"+str(i)+"p"+self.imgtype
-                                    self._save_image_with_profile(img_name, images[i])  # PNG, TIFならHDR OK
+                                    self._save_image_with_profile(img_name, self._still_rgb(images, yuv, i))  # PNG, TIFならHDR OK
                                 else :
                                     #HDR対応
                                     if use_yuv_native:

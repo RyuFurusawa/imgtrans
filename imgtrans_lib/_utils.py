@@ -11,6 +11,8 @@ import subprocess
 import cv2
 import numpy as np
 
+from ._color import MATRICES
+
 
 # swscale は 420系サブサンプリング高bit深度 (yuv420p10le 等) → rgb48le の
 # 直接変換で誤った色を返すバグがあるため (PyAV 15.x / FFmpeg 7 で確認)、
@@ -18,8 +20,11 @@ import numpy as np
 _BROKEN_420_HIGHBIT = {"yuv420p10le", "yuv420p12le", "yuv420p16le", "p010le", "p016le"}
 
 
-def frame_to_ndarray(frame, fmt, rotation=0):
+def frame_to_ndarray(frame, fmt, rotation=0, matrix=None):
     """PyAV VideoFrame → ndarray。420系10bitソースの rgb48le 変換バグを回避する。
+
+    matrix: 素材の YUV が従う係数の名前 (_color.MATRICES)。None なら swscale の既定で、
+    素材のタグに関係なく BT.601 になる。
 
     rotation: 入力ストリームの Display Matrix 回転角 (ffprobe の rotation 値)。
     PyAV は OpenCV と違い回転メタデータを適用しないため、ここで適用して
@@ -27,7 +32,14 @@ def frame_to_ndarray(frame, fmt, rotation=0):
     -90 → 時計回り90°、90 → 反時計回り90°、180 → 180°。"""
     if fmt == "rgb48le" and frame.format.name in _BROKEN_420_HIGHBIT:
         frame = frame.reformat(format="yuv422p10le")
-    arr = frame.to_ndarray(format=fmt)
+    opts = {}
+    if matrix is not None and not frame.format.is_rgb:
+        cs = MATRICES[matrix][2]
+        # PyAV は変換元と変換先の指定が同じだと係数を設定しないので、必ず違う番号を渡す
+        opts = dict(src_colorspace=cs, dst_colorspace=5 if cs != 5 else 1)
+        if frame.color_range == 2:      # フルレンジ
+            opts.update(src_color_range=2, dst_color_range=2)
+    arr = frame.to_ndarray(format=fmt, **opts)
     k = int(rotation / 90) % 4
     if k:
         arr = np.ascontiguousarray(np.rot90(arr, k=int(rotation / 90)))

@@ -3,9 +3,11 @@
 含むもの:
 - print_progress     : 進捗表示 (時間 / メモリ / フレーム)
 - _open_pyav         : PyAV で動画を開く (復号は全コアを使う)
-- _can_use_yuv_native / _buffer_bytes_per_pixel : 経路の判定と、出力バッファの大きさ
+- _yuv_native_format  : YUV のまま通すか、RGB を経由するかの判定
+- _yuv_buffers / _buffer_bytes_per_pixel : 出力バッファと、その大きさ
+- _slit_writer / _still_rgb : バッファへの書き写しと、静止画への取り出し
 - _process_frame*    : 1 フレームをスリットスキャンして images[] に書き込み
-                       (new_transprocess / videos_transprocess は _slit_writer.SlitWriter を使う)
+                       (new_transprocess / videos_transprocess は _slit_writer を使う)
 - _build_frame_map   : maneuver 配列から {frame: (出力枚の配列, 出力位置の配列)} を構築
 - _iterate_frames    : 入力動画/シーケンスをフレーム単位で取り出すジェネレータ
 - _determine_output_path / _should_render_now / _should_open_sink
@@ -13,10 +15,14 @@
 """
 import sys
 import gc
+from functools import partial
+
 import av
 import cv2
 import numpy as np
 
+from ._color import yuv10_to_rgb16
+from ._slit_writer import SlitWriter
 from ._utils import frame_to_ndarray
 from ._jit_kernels import (
     _HAS_NUMBA,
@@ -37,29 +43,66 @@ class FrameProcMixin:
         stream.thread_type = "AUTO"
         return container, stream
 
-    def _can_use_yuv_native(self, out_type):
-        """RGB に変換せず、YUV のまま書き出せる組み合わせか"""
-        transfer = getattr(self, "input_transfer", "")
-        same_transfer = (
-            self.force_hdr_mode is None
-            or (self.force_hdr_mode == "pq" and transfer == "smpte2084")
-            or (self.force_hdr_mode == "hlg" and transfer == "arib-std-b67")
-        )
-        return (
-            self.is_morethan_8bit
-            and out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444)
-            and same_transfer
-            # 回転メタデータ付き入力は RGB 経由で回転を適用する必要がある
-            and getattr(self, "input_rotation", 0) == 0
-            # 複数fpsレンダリング時は RGB 経由のソース切替パスを使う
-            and len(self.depth_to_sel_recfps) == 0 and len(self.another_videos) == 0
-        )
+    def _is_plain_prores(self, out_type):
+        """色を直す前から YUV のまま通していた組み合わせか (ProRes、回転なし、素材 1 本)"""
+        return (out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444)
+                and self.input_rotation == 0
+                and len(self.depth_to_sel_recfps) == 0 and len(self.another_videos) == 0)
 
-    def _buffer_bytes_per_pixel(self, out_type):
+    def _yuv_native_format(self, out_type, keeps_tmp=False, xy_trans_out=False):
+        """RGB に変換せず YUV のまま通せるときの、出力バッファの形式 (pix_fmt)。通せなければ None
+
+        YUV のままなら変換の係数を取り違えることがなく、全画面の変換が要らないぶん速い。
+        keeps_tmp: 途中経過を tmp/*.npy に残す書き出しか (rendered_npys_to_mov で読める RGB にする)"""
+        same_transfer = self.force_hdr_mode is None or (
+            self.input_transfer == {"pq": "smpte2084", "hlg": "arib-std-b67"}.get(self.force_hdr_mode))
+        if not self.is_morethan_8bit or not same_transfer:
+            return None
+        plain_prores = self._is_plain_prores(out_type)
+        if self.legacy_color:
+            return "yuv422p10le" if plain_prores else None
+        prores = out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444)
+        if self._input_is_rgb() or not prores and (
+                keeps_tmp or self.input_pix_fmt not in ("yuv420p10le", "yuv422p10le")):
+            return None
+        # 静止画など、RGB 経由のときにスリットごとの色差が残っていたものは、4:4:4 にして残す
+        if out_type == self.OUT_STILL or xy_trans_out or (
+                out_type == self.OUT_PRORES_4444 and not plain_prores):
+            return "yuv444p10le"
+        return "yuv422p10le"
+
+    def _input_is_rgb(self):
+        return (self.input_pix_fmt or "").startswith(("gbr", "rgb", "bgr"))
+
+    def _rgb_matrix(self):
+        """RGB へ変換するときの係数の名前。None なら swscale の既定 (BT.601、色を直す前と同じ)"""
+        return None if self.legacy_color else self._input_matrix()
+
+    def _buffer_bytes_per_pixel(self, yuv_format):
         """出力バッファの 1 画素あたりのバイト数 (分割数の見積もり用)"""
-        if self._can_use_yuv_native(out_type):
+        if yuv_format == "yuv422p10le":
             return 4    # 16bit の Y と、幅が半分の Cb / Cr
         return 6 if self.is_morethan_8bit else 3
+
+    @staticmethod
+    def _yuv_buffers(frames, height, width, yuv_format):
+        """YUV のまま通すときの出力バッファ (Y, Cb, Cr)"""
+        chroma_width = width if yuv_format == "yuv444p10le" else (width + 1) // 2
+        return tuple(np.zeros((frames, height, w), dtype=np.uint16)
+                     for w in (width, chroma_width, chroma_width))
+
+    def _slit_writer(self, frame_map, wr_arrays, images, yuv, out_type, slit_step, gap=0):
+        """読み込みループ用の SlitWriter。yuv が None なら images (RGB) へ書く"""
+        return SlitWriter(frame_map, wr_arrays, self.scan_direction, rgb=images, yuv=yuv,
+                          slit_step=slit_step, gap=gap, rotation=self._active_rotation,
+                          mean_chroma=not self._is_plain_prores(out_type))
+
+    def _still_rgb(self, images, yuv, i):
+        """出来上がった i 枚目を、静止画として保存する RGB で返す"""
+        if yuv is None:
+            return images[i]
+        return yuv10_to_rgb16(*(plane[i] for plane in yuv), self._input_matrix(),
+                              full_range=self.input_color_range == "pc")
 
     def print_progress(self,
                     current: int,
@@ -182,12 +225,9 @@ class FrameProcMixin:
 
     @staticmethod
     def _yuv10_cols_to_rgb48(y, cb, cr):
-        """10bit limited-range YUV → 16bit RGB 変換 (抽出済みの列/行のみ)。
-        係数は swscale の既定 (BT.601) に合わせる。既存の rgb48le パスは
-        入力の colorspace タグに関わらず swscale 既定行列で変換されており、
-        出力側 ffmpeg (rawvideo rgb48 → yuv) も同じ既定行列で戻すため、
-        ここも 601 に揃えることで既存出力とほぼ一致する
-        (実測 max 177/65535、残差はクロマ補間方式の差由来)。"""
+        """10bit limited-range YUV → 16bit RGB 変換 (抽出済みの列/行のみ)。legacy_color 用。
+        係数は swscale の既定 (BT.601)。出力側の ffmpeg も BT.601 で戻す H.265
+        (out_type 2 / 5) なら打ち消し合うが、ProRes と out_type 7 では色がずれる。"""
         yf  = (y.astype(np.float32)  -  64.0) * (65535.0 / 876.0)
         cbf = (cb.astype(np.float32) - 512.0) * (65535.0 / 896.0)
         crf = (cr.astype(np.float32) - 512.0) * (65535.0 / 896.0)
@@ -223,13 +263,15 @@ class FrameProcMixin:
 
         i_arr, p_arr = slits
         src_coords = wr_arrays[i_arr, p_arr, 0].astype(np.int32)
+        to_rgb = self._yuv10_cols_to_rgb48 if self.legacy_color else partial(
+            yuv10_to_rgb16, matrix=self._input_matrix(), full_range=self.input_color_range == "pc")
 
         if self.scan_direction % 2 == 1:
             # 縦スキャン: 列抽出 (422 の chroma は水平半幅 → x//2)
             y_c  = y_img[::slit_step, src_coords]        # (H_eff, n)
             cb_c = cb_img[::slit_step, src_coords // 2]
             cr_c = cr_img[::slit_step, src_coords // 2]
-            rgb = self._yuv10_cols_to_rgb48(y_c, cb_c, cr_c)  # (H_eff, n, 3)
+            rgb = to_rgb(y_c, cb_c, cr_c)  # (H_eff, n, 3)
             for k in range(len(i_arr)):
                 images[i_arr[k] + gap, :, p_arr[k]] = rgb[:, k]
         else:
@@ -237,7 +279,7 @@ class FrameProcMixin:
             y_r  = y_img[src_coords, ::slit_step]        # (n, W_eff)
             cb_r = np.repeat(cb_img[src_coords], 2, axis=1)[:, :w][:, ::slit_step]
             cr_r = np.repeat(cr_img[src_coords], 2, axis=1)[:, :w][:, ::slit_step]
-            rgb = self._yuv10_cols_to_rgb48(y_r, cb_r, cr_r)  # (n, W_eff, 3)
+            rgb = to_rgb(y_r, cb_r, cr_r)  # (n, W_eff, 3)
             images[i_arr + gap, p_arr, :] = rgb
 
         return len(i_arr)
@@ -343,9 +385,8 @@ class FrameProcMixin:
                     break
                 if idx not in needed_frames:
                     continue
-                yield idx, frame_to_ndarray(frame, pyav_fmt,
-                                            rotation=getattr(self, "_active_rotation",
-                                                             getattr(self, "input_rotation", 0)))
+                yield idx, frame_to_ndarray(frame, pyav_fmt, rotation=self._active_rotation,
+                                            matrix=self._rgb_matrix())
                 needed_frames.discard(idx)
                 if not needed_frames:
                     break

@@ -166,6 +166,17 @@ def _scatter_plane(ring, e, x, i, p, out):
 
 
 @njit(cache=True, parallel=True, nogil=True)
+def _scatter_mean(ring, e, x, i, p, out):
+    """_scatter_plane と同じ場所へ、すでに書いてある値との平均を書く"""
+    L = out.shape[1]
+    n = len(e)
+    for b in prange(_NB):
+        for row in range(L * b // _NB, L * (b + 1) // _NB):
+            for k in range(n):
+                out[i[k], row, p[k]] = (out[i[k], row, p[k]] + ring[e[k], row, x[k]] + 1) >> 1
+
+
+@njit(cache=True, parallel=True, nogil=True)
 def _scatter_rgb(ring, e, x, i, p, out):
     """_scatter_plane の RGB 版"""
     L = out.shape[1]
@@ -200,6 +211,30 @@ def _yuv_rows(y, cb, cr, c420, step, sy, i, p, img_y, img_cb, img_cr, half):
                 q = c * step // 2
                 img_cb[i[k], p[k], c] = (3 * cb[a, q] + cb[o, q] + 2) >> 2
                 img_cr[i[k], p[k], c] = (3 * cr[a, q] + cr[o, q] + 2) >> 2
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def _yuv_rows_rot(y, cb, cr, c420, step, sy, i, p, img_y, img_cb, img_cr, half):
+    """_yuv_rows の回転メタデータ (90/270 度) つき素材用。
+
+    表示の 1 行は素材の 1 列。色差は行の中で 1 画素ずつあるので、出力が半幅なら
+    隣り合う 2 画素を平均する。"""
+    w = img_y.shape[2]
+    wc = img_cb.shape[2]
+    nc = cb.shape[1]
+    for k in prange(len(i)):
+        s = sy[k]
+        for c in range(w):
+            img_y[i[k], p[k], c] = y[s, c * step]
+        for src, out in ((cb, img_cb), (cr, img_cr)):
+            for q in range(wc):
+                total = 0
+                for c in ((2 * q, min(2 * q + 1, w - 1)) if half else (q, q)):
+                    a = o = c * step
+                    if c420:
+                        a, o = _chroma_pair(c * step, nc)
+                    total += (3 * src[s // 2, a] + src[s // 2, o] + 2) >> 2
+                out[i[k], p[k], q] = (total + 1) >> 1
 
 
 @njit(cache=True, parallel=True, nogil=True)

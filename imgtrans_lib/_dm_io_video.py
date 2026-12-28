@@ -1,16 +1,21 @@
 """drawManeuver の動画 I/O (IOVideoMixin)
 
 含むもの:
-- _build_ffmpeg_cmd : 出力形式毎の ffmpeg コマンド生成 (H.264/H.265/ProRes/HDR/SDR)
+- _resolve_out_color_meta / _input_matrix : 出力に付ける色のタグと、素材の YUV が従う係数
+- _build_ffmpeg_cmd : 出力形式毎の ffmpeg コマンド生成 (H.265/ProRes/HDR/SDR)
+- _build_ffmpeg_cmd_legacy : 同、legacy_color = True のとき用 (色を直す前のコマンド)
 - _open_video_sink  : ffmpeg/PyAV シンクをオープン
 - _write_video_frame: シンクへ 1 フレームを書き込み (RGB/YUV, HDR/SDR 自動切替)
 - _close_video_sink : シンクをクローズ
 - yuv420_to_rgb     : YUV420 planar → RGB 静的変換ヘルパ
 """
+import re
 import sys
 import subprocess
 import cv2
 import numpy as np
+
+from ._color import MATRICES
 
 
 class IOVideoMixin:
@@ -32,9 +37,77 @@ class IOVideoMixin:
             return "bt709", "bt709", "bt709"
         return "bt2020", "smpte2084", "bt2020nc"
 
-    def _build_ffmpeg_cmd(self, out_path: str, width: int, height: int, fps: float, out_type: int, use_yuv_native: bool = False):
+    def _input_matrix(self):
+        """素材の YUV が従う係数の名前 (_color.MATRICES のキー)。
+
+        タグが無いときは、10bit なら出力のタグと同じ決め方 (bt709 でなければ BT.2020)、
+        8bit なら再生ソフトと同じ決め方 (HD 以上は BT.709、SD は BT.601) で補う。"""
+        if self.input_colorspace in MATRICES:
+            return self.input_colorspace
+        if self.is_morethan_8bit:
+            return "bt709" if self.input_transfer == "bt709" else "bt2020nc"
+        return "bt709" if max(self.width, self.height) >= 1280 else "smpte170m"
+
+    def _build_ffmpeg_cmd(self, out_path: str, width: int, height: int, fps: float, out_type: int, use_yuv_native=None):
         """
         出力タイプに応じて ffmpeg の Popen コマンド配列を作る。
+        use_yuv_native: stdin へ YUV のまま流すときの pix_fmt ("yuv422p10le" / "yuv444p10le")。
+                        None / False なら rgb48le を流す。
+
+        流す画素の色と、ファイルに書く色の両方を必ず明示する。ffmpeg は指定が無いと
+        素材に関係なく BT.601 の係数で変換し、色がずれる。係数かレンジが違うときだけ
+        scale で変換し、同じなら値に手を加えない。
+        """
+        if self.legacy_color or out_type == self.OUT_H264:
+            return self._build_ffmpeg_cmd_legacy(out_path, width, height, fps, out_type, bool(use_yuv_native))
+        if out_type not in self._ENCODERS:
+            raise ValueError(f"Unsupported out_type: {out_type}")
+        enc = self._ENCODERS[out_type]
+        to_sdr = out_type in (self.OUT_H265_SDR, self.OUT_PRORES_422_SDR)
+        pri, trc, mat = ("bt709",) * 3 if to_sdr else self._resolve_out_color_meta()
+
+        def tags(matrix, color_range):
+            return ["-color_primaries", pri, "-color_trc", trc,
+                    "-colorspace", matrix, "-color_range", color_range]
+
+        if use_yuv_native:
+            pix_fmt = use_yuv_native
+            src, src_range = self._input_matrix(), ("pc" if self.input_color_range == "pc" else "tv")
+            if not to_sdr and src in ("bt709", "bt2020nc"):
+                mat = src       # 値はそのまま書くので、係数のタグは素材に合わせる
+            in_tags = tags(src, src_range)
+            convert = [] if (src, src_range) == (mat, "tv") else [
+                "-vf", f"scale=in_color_matrix={MATRICES[src][3]}:in_range={src_range}"
+                       f":out_color_matrix={MATRICES[mat][3]}:out_range=tv"]
+        else:
+            pix_fmt = "rgb48le"
+            in_tags = ["-color_primaries", pri, "-color_trc", trc]
+            convert = ["-vf", f"scale=out_color_matrix={MATRICES[mat][3]}:out_range=tv"]
+
+        codec = ["-c:v", enc["codec"], "-pix_fmt", enc["pix_fmt"]]
+        if "profile" in enc:
+            codec += ["-profile:v", enc["profile"]]
+        if out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444):
+            codec += ["-vendor", "apl0"]
+        if "tagv" in enc:
+            codec += ["-tag:v", enc["tagv"]]
+        if enc["codec"] == "libx265":
+            params = enc["x265_params"]
+            if trc == "arib-std-b67":
+                params = "hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"
+            elif trc == "bt709":
+                params = "repeat-headers=1:hdr-opt=0:colorprim=bt709:transfer=bt709:colormatrix=bt709"
+            codec += ["-x265-params", re.sub(r"colormatrix=\w+", f"colormatrix={mat}", params)]
+
+        cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", pix_fmt,
+               "-s:v", f"{width}x{height}", "-r", str(fps), *in_tags, "-i", "-",
+               *convert, *codec, *tags(mat, "tv"), out_path]
+        print("FFmpeg CMD:", " ".join(cmd))
+        return cmd
+
+    def _build_ffmpeg_cmd_legacy(self, out_path: str, width: int, height: int, fps: float, out_type: int, use_yuv_native: bool = False):
+        """
+        _build_ffmpeg_cmd の、色を直す前の版 (legacy_color = True のとき)。
         use_yuv_native=True の場合、入力は yuv422p10le (planar) を stdin で流す。
         それ以外は rgb48le の RAW を stdin で流し込む前提。
         """
@@ -216,10 +289,10 @@ class IOVideoMixin:
         print("FFmpeg CMD:", " ".join(cmd))
         return cmd
     
-    def _open_video_sink(self, out_path: str, width: int, height: int, fps: float, out_type: int, use_yuv_native: bool = False):
+    def _open_video_sink(self, out_path: str, width: int, height: int, fps: float, out_type: int, use_yuv_native=None):
         print(sys._getframe().f_code.co_name)
         """
-        書き出し先を用意。
+        書き出し先を用意。use_yuv_native は _build_ffmpeg_cmd と同じ (YUV のまま流すときの pix_fmt)。
         - HDR系(OUT_H265/PRORES系) or 入力が >8bit → ffmpeg stdin
         - それ以外（SDR 8bit H.264 等）→ OpenCV VideoWriter
         戻り値: ("ffmpeg", Popen) or ("cv2", cv2.VideoWriter)
@@ -267,10 +340,9 @@ class IOVideoMixin:
                     y  = y.transpose(1, 0)[::-1]
                     cb = cb.transpose(1, 0)[::-1]
                     cr = cr.transpose(1, 0)[::-1]
-            # planar yuv422p10le: Y全画素 → Cb半幅 → Cr半幅
-            sink_obj.stdin.write(y.astype(np.uint16).tobytes())
-            sink_obj.stdin.write(cb.astype(np.uint16).tobytes())
-            sink_obj.stdin.write(cr.astype(np.uint16).tobytes())
+            # planar: Y全画素 → Cb → Cr (4:2:2 なら Cb / Cr は半幅)
+            for plane in (y, cb, cr):
+                sink_obj.stdin.write(np.ascontiguousarray(plane, dtype=np.uint16))
             return
 
         # === 回転・XY変換（RGBパス）===

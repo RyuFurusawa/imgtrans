@@ -17,11 +17,28 @@ import cv2
 import numpy as np
 import av
 
+from ._color import MATRICES
 from ._utils import extract_base_string
 
 
+def _rgb_to_yuv_args(sdr, dtype, legacy_color):
+    """RGB にしたときと同じ係数で YUV に戻し、色のタグを付ける ffmpeg の引数。
+
+    ライブラリが書く uint16 の npy は素材のタグどおりの係数で、uint8 (OpenCV の復号結果) は
+    BT.601 で RGB になっている。指定しないと ffmpeg は出力形式によって違う係数で戻し、色がずれる。
+    sdr: True なら BT.709、False なら BT.2020 + PQ
+    legacy_color: 何も指定しない (2026年12月に直す前と同じ)"""
+    if legacy_color:
+        return []
+    primaries, transfer, matrix = ("bt709",) * 3 if sdr else ("bt2020", "smpte2084", "bt2020nc")
+    used = MATRICES[matrix][3] if dtype == np.uint16 else "bt601"
+    return ["-vf", f"scale=out_color_matrix={used}:out_range=tv,"
+                   f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}"]
+
+
 def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_end=None,
-                         out_type=None, images=None, per_frame=False, separate_out=False):
+                         out_type=None, images=None, per_frame=False, separate_out=False,
+                         legacy_color=False):
     """
     npy データを動画に変換する統合関数。
     以下のすべてのユースケースに対応:
@@ -53,6 +70,10 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
     色順序の自動判定:
         uint8  npy → cv2由来 (BGR) → RGB に自動変換
         uint16 npy → PyAV由来 (RGB) → 変換なし
+
+    legacy_color:
+        True → 2026年12月に色を直す前と同じ変換で書く。それより前の版が作った uint16 の npy を
+               H.265 (out_type 2 / 5) にするときは True にする (付けないと色がずれる)
     """
     # --- out_type 定数 ---
     OT_H264         = 1
@@ -112,7 +133,8 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
         for idx, npy_file in enumerate(sorted_files):
             sep_out_dir = out_dir + f"_sep{idx}"
             print(f"\n--- separate_out: {idx+1}/{len(sorted_files)} ---")
-            rendered_npys_to_mov(sep_out_dir, npys_path=npy_file, out_fps=out_fps, out_type=out_type)
+            rendered_npys_to_mov(sep_out_dir, npys_path=npy_file, out_fps=out_fps, out_type=out_type,
+                                 legacy_color=legacy_color)
         return
 
     # ========================================================
@@ -259,6 +281,9 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
         ]
     else:
         raise ValueError(f"Unsupported out_type: {out_type}")
+    if use_16bit:
+        at = cmd.index("-c:v")
+        cmd[at:at] = _rgb_to_yuv_args(out_type in (OT_H265_SDR, OT_PRORES_422_SDR), dtype, legacy_color)
 
     print("FFmpeg CMD:", " ".join(cmd))
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -299,7 +324,7 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
 
 def rearrange_wide_video(output_path, input_path=None, npys_path=None,
                          sep_start=0, sep_end=None,
-                         roll_offset=0, out_fps=30, out_type=None):
+                         roll_offset=0, out_fps=30, out_type=None, legacy_color=False):
     """
     横長動画（W×H）を中央で分割し上下に再配置して (W//2)×(2H) の動画を生成する。
     入力は動画ファイル(input_path)または sep-*.npy フォルダ(npys_path)のどちらかを指定。
@@ -323,6 +348,7 @@ def rearrange_wide_video(output_path, input_path=None, npys_path=None,
         roll_offset : 横方向の循環シフト量（ピクセル、デフォルト 0）
         out_fps     : 出力 fps（デフォルト 30）
         out_type    : 出力コーデック（drawManeuver 定数、None = cv2 mp4v）
+        legacy_color: rendered_npys_to_mov と同じ（True = 色を直す前と同じ変換）
     """
     if input_path is None and npys_path is None:
         raise ValueError("input_path か npys_path のどちらかを指定してください")
@@ -487,6 +513,9 @@ def rearrange_wide_video(output_path, input_path=None, npys_path=None,
             if npys_path is None:
                 cap.release()
             raise ValueError(f"Unsupported out_type: {out_type}")
+        if use_16bit:
+            at = cmd.index("-c:v")
+            cmd[at:at] = _rgb_to_yuv_args(out_type in (OT_H265_SDR, OT_PRORES_422_SDR), npy_dtype, legacy_color)
 
         print("FFmpeg CMD:", " ".join(cmd))
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -628,6 +657,10 @@ def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
     use_hw = False          # scale_vt 使用フラグ (-init_hw_device 付与用)
     vf_parts = []
 
+    # タグの無い素材 (OpenCV が書いた H.264 など) は、再生ソフトと同じく HD 以上なら BT.709 とみなす
+    if src_space == "unknown" and max(vstream.get("width", 0), vstream.get("height", 0)) >= 1280:
+        vf_parts.append("setparams=colorspace=bt709")
+
     # select フィルタ (特定フレームのみ) — HW upload より前に置く
     if frame_array is not None:
         sel = "+".join(f"eq(n\\,{int(n)})" for n in frame_array)
@@ -677,6 +710,11 @@ def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
             print("[mov_to_seq] 色変換フィルタ無し → source フォールバック")
             color_mode = "source"
 
+    if img_format == "jpg":
+        # JPEG は BT.601・フルレンジと決まっている。flags が無いと変換の丸めで 1% ほど暗くなる
+        vf_parts.append("scale=out_color_matrix=bt601:out_range=pc"
+                        ":flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp")
+
     vf_str = ",".join(vf_parts) if vf_parts else None
 
     # ── 5. 出力コーデック / メタデータ設定 ────────────────────────────
@@ -699,7 +737,9 @@ def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
 
     # 色メタデータ付与
     meta_args = []
-    if color_mode == "hlg":
+    if img_format == "jpg":
+        pass    # JPEG には色のタグが無い。-colorspace を付けると、ffmpeg がその係数へ変換し直してしまう
+    elif color_mode == "hlg":
         meta_args += ["-color_primaries", "bt2020", "-color_trc", "arib-std-b67",
                       "-colorspace", "bt2020nc", "-color_range", "tv"]
     elif color_mode == "sdr":
