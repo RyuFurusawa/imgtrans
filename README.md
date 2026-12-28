@@ -2247,10 +2247,11 @@ bm.hw_prores = True         # set this before rendering
 bm.new_transprocess(out_type=bm.OUT_PRORES_422)
 ```
 
-| Full render, 4K HDR, vertical slits (M4 Max) | `prores_ks` (default) | `hw_prores = True` |
+| Full render, 4K, vertical slits (M4 Max) | `prores_ks` (default) | `hw_prores = True` |
 |---|---:|---:|
-| Swapping time and space, 3,840 frames | 2.6 min | 1.4 min |
-| `addTrans(3000)` | 1.9 min | 1.1 min |
+| HDR, swapping time and space, 3,840 frames | 2.6 min | 1.4 min |
+| HDR, `addTrans(3000)` | 1.9 min | 1.1 min |
+| 10-bit SDR, swapping time and space, 3,840 frames | 2.7 min | 1.8 min |
 
 - **Quality**: on seven kinds of frames made from 4K footage, the result was closer to the original than with `prores_ks` (3–8 dB higher luma PSNR).
 - **Pixel values**: both encoders are lossy, so the values are not identical to those written by `prores_ks`. Color tags, frame counts and timestamps are the same, and the files can be joined with ones written by `prores_ks`.
