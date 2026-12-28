@@ -539,16 +539,25 @@ Y / Cb / Cr バッファ (numpy uint16 配列, 各プレーン独立)
 
 ##### 以前の色で書き出す（`legacy_color`）
 
-2026年12月に、次の経路の色のずれ（色票で最大 9〜12%、特に緑）を直しました: 静止画、`OUT_PRORES_422_SDR`、`OUT_H265_HW`、複数 fps の切り替え、回転メタデータつきの素材。それより前に書き出した映像の続きや差し替えを作るときは、以前と同じ色で書き出せます:
+2026年12月に色のずれを直したため、それより前に書き出した映像とは色が変わる経路があります。
+
+| 経路 | 変化（色票での最大値） |
+|---|---|
+| 静止画、`OUT_PRORES_422_SDR`、`OUT_H265_HW`、複数 fps の切り替え、回転メタデータつきの素材、`surfaceTransprocess`、RGB の素材、`rendered_mov_to_seq` の JPG | 8〜12%（特に緑） |
+| フルレンジの 10bit 素材 | 7〜19%（ProRes では白が 109% になっていた） |
+| HDR の素材 → `OUT_H265_SDR` | 約 4% |
+| 色のタグが係数の bt709 だけの 10bit 素材（以前の版が `OUT_PRORES_422_SDR` で書き出した映像など） | 出力のタグが PQ の HDR から SDR に変わる |
+| 上のどれにも当てはまらない `OUT_H265` / `OUT_H265_SDR` | 0.5% 以下 |
+| 上のどれにも当てはまらない `OUT_PRORES_422` / `OUT_PRORES_4444` と、`OUT_H264` | 変わらない |
+
+以前の映像の続きや差し替えを作るときは、以前と同じ色で書き出せます:
 
 ```python
 bm = imgtrans.drawManeuver(videopath, sd=1)
 bm.legacy_color = True      # レンダリングの前に指定する
 ```
 
-以前の版が作った `tmp/*.npy` を `rendered_npys_to_mov` / `rearrange_wide_video` で H.265 にするときは、`legacy_color=True` を渡してください。
-
-同じ直しで、色のタグが係数の bt709 だけの 10bit 素材（以前の版が `OUT_PRORES_422_SDR` で書き出した映像など）を、SDR として扱うようにしました。以前は出力に PQ の HDR のタグが付いていました。
+以前の版が作った `tmp/*.npy` を `rendered_npys_to_mov` / `rearrange_wide_video` で H.265 にするときと、`rendered_mov_to_seq` を以前の色で使うときは、引数で `legacy_color=True` を渡してください。
 
 #### 音声のレンダリング
 映像と同じ軌道データ（`data`）を音に適用する方法は2系統あります。
@@ -1039,7 +1048,7 @@ print(bm.data.shape)
 - [`export_segments`](#export_segments): ソース映像からA/B群セグメントをフレーム番号付きで書き出す。A群は順再生、B群は水平反転＋逆再生。実時間速度補正対応。
 - [`rendered_npys_to_mov`](#rendered_npys_to_mov): 分割レンダリングされたnpyファイルを1本の動画に結合する。全`out_type`フォーマット（H.264, H.265, ProRes 422, ProRes 4444等）に対応。
 - [`rearrange_wide_video`](#rearrange_wide_video): ワイドパノラマ映像の左半分と右半分のカラムをインターリーブして再配置する。npyファイルまたは既存の映像ファイルから読み込み可能。
-- [`rendered_mov_to_seq`](#rendered_mov_to_seq): レンダリング済み映像からフレームを抽出して連番画像として保存。引数: `video_path`(str), `divide_num`(int: サブフォルダ分割), `img_format`(str: `'jpg'`|`'png'`|`'ultrahdr'`|`'avif'`|`'npy'`), `frame_array`(array: 選択抽出), `color_mode`(str: `'source'`|`'sdr'`|`'hlg'`)。
+- [`rendered_mov_to_seq`](#rendered_mov_to_seq): レンダリング済み映像からフレームを抽出して連番画像として保存。引数: `video_path`(str), `divide_num`(int: サブフォルダ分割), `img_format`(str: `'jpg'`|`'png'`|`'ultrahdr'`|`'avif'`|`'npy'`), `frame_array`(array: 選択抽出), `color_mode`(str: `'source'`|`'sdr'`|`'hlg'`), `legacy_color`(bool: 2026年12月より前の色で書き出す)。
 - [`convert_npy_to_jpg`](#convert_npy_to_jpg): 単一のnpyファイル（保存されたフレーム配列）をJPEG画像に変換する。
 - [`custom_blur`](#custom_blur): 指定フレーム範囲と次元に対してデータ配列に重み付き平均ブラーを適用する。`applyCustomeBlur`で内部使用。
 - [`custom_onedimention_blur`](#custom_onedimention_blur): 指定フレーム範囲に対する1次元の重み付き平均ブラー。

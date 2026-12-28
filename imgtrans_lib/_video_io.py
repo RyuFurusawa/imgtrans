@@ -566,7 +566,7 @@ def rearrange_wide_video(output_path, input_path=None, npys_path=None,
 
  # videoパスから、指定した数の静止画を出力する
 def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
-                        frame_array=None, color_mode='source'):
+                        frame_array=None, color_mode='source', legacy_color=False):
     """動画からフレームを静止画として切り出す (ffmpeg ベース / HDR 色空間対応)。
 
     Parameters
@@ -588,6 +588,8 @@ def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
         'source' — 入力の色空間メタデータをそのまま保持 (デフォルト)
         'sdr'    — BT.709 SDR にトーンマップ (互換性最大)
         'hlg'    — PQ→HLG 変換 (要 zscale/libzimg、無ければ source にフォールバック)
+    legacy_color : bool
+        True にすると、2026年12月に色のずれを直す前と同じ変換 (JPG と、タグの無い素材の色が変わる)。
 
     Returns
     -------
@@ -658,7 +660,8 @@ def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
     vf_parts = []
 
     # タグの無い素材 (OpenCV が書いた H.264 など) は、再生ソフトと同じく HD 以上なら BT.709 とみなす
-    if src_space == "unknown" and max(vstream.get("width", 0), vstream.get("height", 0)) >= 1280:
+    if (not legacy_color and src_space == "unknown"
+            and max(vstream.get("width", 0), vstream.get("height", 0)) >= 1280):
         vf_parts.append("setparams=colorspace=bt709")
 
     # select フィルタ (特定フレームのみ) — HW upload より前に置く
@@ -710,7 +713,7 @@ def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
             print("[mov_to_seq] 色変換フィルタ無し → source フォールバック")
             color_mode = "source"
 
-    if img_format == "jpg":
+    if img_format == "jpg" and not legacy_color:
         # JPEG は BT.601・フルレンジと決まっている。flags が無いと変換の丸めで 1% ほど暗くなる
         vf_parts.append("scale=out_color_matrix=bt601:out_range=pc"
                         ":flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp")
@@ -737,7 +740,7 @@ def rendered_mov_to_seq(video_path, divide_num=None, img_format='jpg',
 
     # 色メタデータ付与
     meta_args = []
-    if img_format == "jpg":
+    if img_format == "jpg" and not legacy_color:
         pass    # JPEG には色のタグが無い。-colorspace を付けると、ffmpeg がその係数へ変換し直してしまう
     elif color_mode == "hlg":
         meta_args += ["-color_primaries", "bt2020", "-color_trc", "arib-std-b67",

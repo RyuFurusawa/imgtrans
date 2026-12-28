@@ -592,16 +592,25 @@ Output Video File (ProRes 422/4444)
 
 ##### Rendering with the previous colors (`legacy_color`)
 
-In December 2026 a color shift (up to 9–12 % on color patches, mostly in greens) was fixed for still images, `OUT_PRORES_422_SDR`, `OUT_H265_HW`, multi-fps rendering and sources with rotation metadata. To continue or replace parts of a video rendered before that, the previous colors can still be produced:
+A color shift was fixed in December 2026, so some routes no longer match videos rendered before that:
+
+| Route | Change (maximum on color patches) |
+|---|---|
+| Still images, `OUT_PRORES_422_SDR`, `OUT_H265_HW`, multi-fps rendering, sources with rotation metadata, `surfaceTransprocess`, RGB sources, JPGs from `rendered_mov_to_seq` | 8–12 %, mostly in greens |
+| Full-range 10-bit sources | 7–19 % (white used to come out at 109 % in ProRes) |
+| HDR source → `OUT_H265_SDR` | about 4 % |
+| 10-bit sources whose only color tag is the bt709 matrix (for example files that earlier versions wrote with `OUT_PRORES_422_SDR`) | output is tagged as SDR instead of PQ HDR |
+| Any other `OUT_H265` / `OUT_H265_SDR` output | 0.5 % or less |
+| Any other `OUT_PRORES_422` / `OUT_PRORES_4444` output, and `OUT_H264` | none |
+
+To continue or replace parts of an earlier video, the previous colors can still be produced:
 
 ```python
 bm = imgtrans.drawManeuver(videopath, sd=1)
 bm.legacy_color = True      # set this before rendering
 ```
 
-When turning `tmp/*.npy` files made by an earlier version into H.265 with `rendered_npys_to_mov` / `rearrange_wide_video`, pass `legacy_color=True`.
-
-The same change makes 10-bit sources that carry only a bt709 matrix tag (for example files that earlier versions wrote with `OUT_PRORES_422_SDR`) be handled as SDR; before, their output was tagged as PQ HDR.
+When turning `tmp/*.npy` files made by an earlier version into H.265 with `rendered_npys_to_mov` / `rearrange_wide_video`, or to keep the previous colors in `rendered_mov_to_seq`, pass `legacy_color=True` as an argument.
 
 #### Audio Rendering
 There are two ways to apply the same maneuver data (`data`) to sound:
@@ -1093,7 +1102,7 @@ These are not class methods but standalone functions available at the module lev
 - [`export_segments`](#export_segments): Exports A/B segments from a source video with frame number overlay and real-time speed correction. A segments are forward playback; B segments are hflip + reverse.
 - [`rendered_npys_to_mov`](#rendered_npys_to_mov): Combines split-rendered npy files into a single video file. Supports all `out_type` formats (H.264, H.265, ProRes 422, ProRes 4444, etc.).
 - [`rearrange_wide_video`](#rearrange_wide_video): Rearranges a wide panoramic video by interleaving left-half and right-half columns. Can read from npy files or an existing video file.
-- [`rendered_mov_to_seq`](#rendered_mov_to_seq): Extracts frames from a rendered video and saves as an image sequence. Params: `video_path`(str), `divide_num`(int: split into subfolders), `img_format`(str: `'jpg'`|`'png'`|`'ultrahdr'`|`'avif'`|`'npy'`), `frame_array`(array: selective extraction), `color_mode`(str: `'source'`|`'sdr'`|`'hlg'`).
+- [`rendered_mov_to_seq`](#rendered_mov_to_seq): Extracts frames from a rendered video and saves as an image sequence. Params: `video_path`(str), `divide_num`(int: split into subfolders), `img_format`(str: `'jpg'`|`'png'`|`'ultrahdr'`|`'avif'`|`'npy'`), `frame_array`(array: selective extraction), `color_mode`(str: `'source'`|`'sdr'`|`'hlg'`), `legacy_color`(bool: colors used before December 2026).
 - [`convert_npy_to_jpg`](#convert_npy_to_jpg): Converts a single npy file (saved frame array) to JPEG images.
 - [`custom_blur`](#custom_blur): Applies weighted-mean blur to a data array over a specified frame range and dimension. Used internally by `applyCustomeBlur`.
 - [`custom_onedimention_blur`](#custom_onedimention_blur): 1D weighted-mean blur for a single time array over a specified frame range.
