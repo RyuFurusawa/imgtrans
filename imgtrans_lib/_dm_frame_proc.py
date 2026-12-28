@@ -2,14 +2,18 @@
 
 含むもの:
 - print_progress     : 進捗表示 (時間 / メモリ / フレーム)
-- _process_frame*    : 1 フレームをスリットスキャンして images[] に書き込み (RGB / YUV)
-- _build_frame_map   : maneuver 配列から (frame -> [(i, p, src_x_or_y), ...]) マップを構築
+- _open_pyav         : PyAV で動画を開く (復号は全コアを使う)
+- _can_use_yuv_native / _buffer_bytes_per_pixel : 経路の判定と、出力バッファの大きさ
+- _process_frame*    : 1 フレームをスリットスキャンして images[] に書き込み
+                       (new_transprocess / videos_transprocess は _slit_writer.SlitWriter を使う)
+- _build_frame_map   : maneuver 配列から {frame: (出力枚の配列, 出力位置の配列)} を構築
 - _iterate_frames    : 入力動画/シーケンスをフレーム単位で取り出すジェネレータ
 - _determine_output_path / _should_render_now / _should_open_sink
 - _render_images_to_sink / _render_images_to_sink_yuv : セパレート毎の書き出し
 """
 import sys
 import gc
+import av
 import cv2
 import numpy as np
 
@@ -19,17 +23,44 @@ from ._jit_kernels import (
     _process_frame_vertical_jit,
     _process_frame_horizontal_jit,
 )
-try:
-    from ._jit_kernels import (
-        _process_frame_vertical_yuv_jit,
-        _process_frame_horizontal_yuv_jit,
-    )
-except ImportError:
-    _process_frame_vertical_yuv_jit = None
-    _process_frame_horizontal_yuv_jit = None
 
 
 class FrameProcMixin:
+    @staticmethod
+    def _open_pyav(path):
+        """動画を開いて (container, stream) を返す。
+
+        PyAV の既定はスライス単位の並列だけで、HEVC などではほぼ 1 コアでしか復号しない。
+        AUTO にするとコマ単位でも並列になる (4K HEVC 4:2:2 で 24 → 110 fps)。結果は同じ。"""
+        container = av.open(str(path))
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        return container, stream
+
+    def _can_use_yuv_native(self, out_type):
+        """RGB に変換せず、YUV のまま書き出せる組み合わせか"""
+        transfer = getattr(self, "input_transfer", "")
+        same_transfer = (
+            self.force_hdr_mode is None
+            or (self.force_hdr_mode == "pq" and transfer == "smpte2084")
+            or (self.force_hdr_mode == "hlg" and transfer == "arib-std-b67")
+        )
+        return (
+            self.is_morethan_8bit
+            and out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444)
+            and same_transfer
+            # 回転メタデータ付き入力は RGB 経由で回転を適用する必要がある
+            and getattr(self, "input_rotation", 0) == 0
+            # 複数fpsレンダリング時は RGB 経由のソース切替パスを使う
+            and len(self.depth_to_sel_recfps) == 0 and len(self.another_videos) == 0
+        )
+
+    def _buffer_bytes_per_pixel(self, out_type):
+        """出力バッファの 1 画素あたりのバイト数 (分割数の見積もり用)"""
+        if self._can_use_yuv_native(out_type):
+            return 4    # 16bit の Y と、幅が半分の Cb / Cr
+        return 6 if self.is_morethan_8bit else 3
+
     def print_progress(self,
                     current: int,
                     total: int,
@@ -149,54 +180,6 @@ class FrameProcMixin:
 
         return len(slits)   # ← このフレームで処理したスリット数を返す
 
-    def _process_frame_yuv(
-        self, y_img, cb_img, cr_img,
-        frame_index, frame_to_indices, wr_arrays,
-        img_y, img_cb, img_cr, gap=0, slit_step=1):
-        """
-        YUV-native スリットスキャン処理。
-        Y/Cb/Cr の3プレーンをそれぞれ独立に処理する。
-        422 の場合 Cb/Cr は水平半幅なので、列インデックスを //2 する。
-        """
-        slits = frame_to_indices.get(frame_index, [])
-        if not slits:
-            return 0
-
-        i_arr = np.array([i for i, _ in slits], dtype=np.int32)
-        p_arr = np.array([p for _, p in slits], dtype=np.int32)
-        src_coords = wr_arrays[i_arr, p_arr, 0].astype(np.int32)
-
-        if _HAS_NUMBA:
-            if self.scan_direction % 2 == 0:
-                y_h  = y_img[:, ::slit_step]  if slit_step != 1 else y_img
-                cb_h = cb_img[:, ::slit_step] if slit_step != 1 else cb_img
-                cr_h = cr_img[:, ::slit_step] if slit_step != 1 else cr_img
-                _process_frame_horizontal_yuv_jit(
-                    y_h, cb_h, cr_h, i_arr, p_arr, src_coords,
-                    img_y, img_cb, img_cr, gap)
-            else:
-                y_v  = y_img[::slit_step]  if slit_step != 1 else y_img
-                cb_v = cb_img[::slit_step] if slit_step != 1 else cb_img
-                cr_v = cr_img[::slit_step] if slit_step != 1 else cr_img
-                _process_frame_vertical_yuv_jit(
-                    y_v, cb_v, cr_v, i_arr, p_arr, src_coords,
-                    img_y, img_cb, img_cr, gap)
-        else:
-            # NumPy fallback
-            if self.scan_direction % 2 == 0:
-                src_y = wr_arrays[i_arr, p_arr, 0]
-                img_y[i_arr + gap, p_arr, :]  = y_img[src_y, ::slit_step]
-                img_cb[i_arr + gap, p_arr, :] = cb_img[src_y, ::slit_step]
-                img_cr[i_arr + gap, p_arr, :] = cr_img[src_y, ::slit_step]
-            else:
-                for i_val, p_val in zip(i_arr, p_arr):
-                    src_x = wr_arrays[i_val, p_val, 0]
-                    img_y[i_val + gap, :, p_val]      = y_img[::slit_step, src_x]
-                    img_cb[i_val + gap, :, p_val // 2] = cb_img[::slit_step, src_x // 2]
-                    img_cr[i_val + gap, :, p_val // 2] = cr_img[::slit_step, src_x // 2]
-
-        return len(slits)
-
     @staticmethod
     def _yuv10_cols_to_rgb48(y, cb, cr):
         """10bit limited-range YUV → 16bit RGB 変換 (抽出済みの列/行のみ)。
@@ -215,7 +198,7 @@ class FrameProcMixin:
         return np.clip(rgb, 0, 65535).astype(np.uint16)
 
     def _process_frame_col_rgb(
-        self, frame, frame_index, frame_to_indices, wr_arrays, images, gap=0, slit_step=1):
+        self, frame, frame_index, frame_map, wr_arrays, images, gap=0, slit_step=1):
         """_process_frame の列先抽出版 (PyAV RGB経由パス用)。
         フレーム全面を rgb48le 変換せず、このフレームが参照される
         列(縦スキャン)/行(横スキャン)だけを YUV プレーンから抜き出して
@@ -223,8 +206,8 @@ class FrameProcMixin:
         1ソースフレームあたりの参照スリット数が少ない場合、
         全画面 RGB 変換 (フレームあたり数十ms) をほぼゼロにできる。
         images への書き込み配置は _process_frame と同一。"""
-        slits = frame_to_indices.get(frame_index, [])
-        if not slits:
+        slits = frame_map.get(frame_index)
+        if slits is None:
             print("処理するスリットなし", frame_index)
             return 0
         # 420系10bit は chroma 高さが半分なので 422 に揃える (yuv-native と同じ)
@@ -238,8 +221,7 @@ class FrameProcMixin:
         cr_img = np.frombuffer(frame.planes[2], dtype=np.uint16).reshape(
             frame.planes[2].height, frame.planes[2].line_size // 2)[:, :w // 2]
 
-        i_arr = np.array([i for i, _ in slits], dtype=np.int32)
-        p_arr = np.array([p for _, p in slits], dtype=np.int32)
+        i_arr, p_arr = slits
         src_coords = wr_arrays[i_arr, p_arr, 0].astype(np.int32)
 
         if self.scan_direction % 2 == 1:
@@ -258,7 +240,7 @@ class FrameProcMixin:
             rgb = self._yuv10_cols_to_rgb48(y_r, cb_r, cr_r)  # (n, W_eff, 3)
             images[i_arr + gap, p_arr, :] = rgb
 
-        return len(slits)
+        return len(i_arr)
 
     # ====================================================================
     # transprocess 用ヘルパー群 (2026-03 追加)

@@ -35,7 +35,6 @@ import time
 import psutil
 import cv2
 import numpy as np
-import av
 
 from ._utils import append_to_logfile
 
@@ -370,8 +369,7 @@ class SurfaceRenderingMixin:
             if self.is_morethan_8bit or use_pyav:
                 if out_type == 1 and self.is_morethan_8bit:
                     out_type = 2
-                self.container = av.open(self.VIDEO_PATH)
-                self.stream = self.container.streams.video[0]
+                self.container, self.stream = self._open_pyav(self.VIDEO_PATH)
                 self.cap = None
             else:
                 self.cap = cv2.VideoCapture(self.VIDEO_PATH)

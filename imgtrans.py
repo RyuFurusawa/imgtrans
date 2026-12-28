@@ -46,14 +46,6 @@ from imgtrans_lib import (
     _build_mpf_app2,
 )
 
-try:
-    from imgtrans_lib import (
-        _process_frame_vertical_yuv_jit,
-        _process_frame_horizontal_yuv_jit,
-    )
-except ImportError:
-    pass
-
 
 if __name__ == '__main__':
     print("imgtrans (modular shim) — see imgtrans_lib/ for implementation.")

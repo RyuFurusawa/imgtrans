@@ -29,13 +29,6 @@ from ._jit_kernels import (
     _process_frame_vertical_jit,
     _process_frame_horizontal_jit,
 )
-try:
-    from ._jit_kernels import (
-        _process_frame_vertical_yuv_jit,
-        _process_frame_horizontal_yuv_jit,
-    )
-except ImportError:
-    pass
 
 from ._hdr import (
     _pq_eotf,

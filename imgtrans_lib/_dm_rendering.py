@@ -21,6 +21,7 @@ import av
 
 from .hdr_io import oetf_from_scene_linear
 
+from ._slit_writer import SlitWriter
 from ._utils import append_to_logfile, frame_to_ndarray, probe_video_rotation, returnfps
 
 
@@ -160,8 +161,7 @@ class RenderingMixin:
         if self.is_morethan_8bit or use_pyav:
             if out_type == 1 and self.is_morethan_8bit:
                 out_type = 2
-            self.container = av.open(self.VIDEO_PATH)
-            self.stream = self.container.streams.video[0]
+            self.container, self.stream = self._open_pyav(self.VIDEO_PATH)
             self.cap = None
         else:
             self.cap = cv2.VideoCapture(self.VIDEO_PATH)
@@ -262,8 +262,7 @@ class RenderingMixin:
                         # ソース毎に回転メタデータが異なる (プロキシは物理回転済み=0) ため更新
                         self._active_rotation = probe_video_rotation(self.another_videos[fps_idx])
                         if self.is_morethan_8bit or use_pyav:
-                            self.container = av.open(self.another_videos[fps_idx])
-                            self.stream = self.container.streams.video[0]
+                            self.container, self.stream = self._open_pyav(self.another_videos[fps_idx])
                         else:
                             self.cap = cv2.VideoCapture(self.another_videos[fps_idx])
 
@@ -746,10 +745,8 @@ class RenderingMixin:
 
         if render_clip_end == None : render_clip_end = self.data.shape[0]
         render_range =render_clip_end-render_clip_start
-        #HDR対応
-        color_depth = 16 if getattr(self, "input_bit_depth", 8) > 8 else 8
-        num_channels = 3
-        file_size_bytes = (render_range*(self.slit_length//slit_step)*(self.data.shape[1]//scan_step) * color_depth * num_channels) / 8
+        file_size_bytes = (render_range*(self.slit_length//slit_step)*(self.data.shape[1]//scan_step)
+                           * self._buffer_bytes_per_pixel(out_type))
         # Convert the file size to megabytes (1 MB = 1024 * 1024 bytes)
         file_size_megabytes = file_size_bytes / (1024 * 1024)
         if separate_num == None :
@@ -821,8 +818,7 @@ class RenderingMixin:
         if self.is_morethan_8bit or use_pyav:
             if out_type == 1 and self.is_morethan_8bit:
                 out_type = 2
-            self.container = av.open(self.VIDEO_PATH)
-            self.stream = self.container.streams.video[0]
+            self.container, self.stream = self._open_pyav(self.VIDEO_PATH)
             self.cap = None
         else:
             self.cap = cv2.VideoCapture(self.VIDEO_PATH)
@@ -832,22 +828,7 @@ class RenderingMixin:
 
         # === YUV-native パイプライン判定 ===
         # HDR 10bit + ProRes + 同一トランスファー → RGB変換を回避し色精度を維持
-        _hdr_mode_matches = (
-            self.force_hdr_mode is None
-            or (self.force_hdr_mode == "pq" and getattr(self, "input_transfer", "") == "smpte2084")
-            or (self.force_hdr_mode == "hlg" and getattr(self, "input_transfer", "") == "arib-std-b67")
-        )
-        use_yuv_native = (
-            self.is_morethan_8bit
-            and out_type in (self.OUT_PRORES_422, self.OUT_PRORES_4444)
-            and _hdr_mode_matches
-            and out_type != 0
-            and self.container is not None  # PyAVが必要
-            # 回転メタデータ付き入力は RGB 経由で回転を適用する必要がある
-            and getattr(self, "input_rotation", 0) == 0
-            # 複数fpsレンダリング時は RGB 経由のソース切替パスを使う
-            and len(self.depth_to_sel_recfps) == 0
-        )
+        use_yuv_native = self._can_use_yuv_native(out_type) and self.container is not None
         if use_yuv_native:
             print("🎨 YUV-native pipeline: ON (RGB変換スキップ、色精度最大)")
         else:
@@ -1086,8 +1067,8 @@ class RenderingMixin:
                             self._active_rotation = probe_video_rotation(
                                 self.another_videos[self.some_recfps_array.index(fps)])
                             if (self.is_morethan_8bit and out_type > 1) or use_pyav:
-                                self.container = av.open(self.another_videos[self.some_recfps_array.index(fps)])
-                                self.stream = self.container.streams.video[0]
+                                self.container, self.stream = self._open_pyav(
+                                    self.another_videos[self.some_recfps_array.index(fps)])
                             else:
                                 self.cap=cv2.VideoCapture(self.another_videos[self.some_recfps_array.index(fps)])
                                 print("video reload",self.another_videos[self.some_recfps_array.index(fps)])
@@ -1130,46 +1111,32 @@ class RenderingMixin:
                                     self.cap.set(cv2.CAP_PROP_POS_FRAMES,num)
                                     sstime = time.time()
                                     Interval=0
-                                    while(self.cap.isOpened()):
+                                    wr_arrays = wr_array[range_start:range_end]
+                                    frame_map = self._build_frame_map(wr_arrays, fps_scale)
+                                    writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
+                                                        rgb=images, slit_step=slit_step, gap=indices[0])
+                                    for num in range(int(minz), int(maxz) + 1):
+                                        if num not in frame_map:
+                                            if not self.cap.grab():
+                                                break
+                                            continue
                                         ret, frame = self.cap.read()
-                                        if ret:
-                                            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # BGR→RGB統一
-                                        reedfull_bool = num < (maxz+1)
-                                        if ret == True and reedfull_bool :
-                                            stime = time.time()
-                                            if (num > minz or num == minz):
-                                                if self.scan_direction%2 == 0 :
-                                                    for i in range(range_start,range_end):
-                                                        wr =np.array(wr_array[i])
-                                                        indices = np.where(np.floor(wr[:, 1]*fps_scale) == np.floor(num))
-                                                        for p in indices[0]:
-                                                            images[i-seq_read_s,p,:] = frame[wr[p,0],::slit_step]
-                                                        slitscounter += len(indices[0])
-                                                else :
-                                                    for i in range(range_start,range_end):
-                                                        wr =np.array(wr_array[i])
-                                                        indices = np.where(np.floor(wr[:, 1]*fps_scale) == np.floor(num))
-                                                        # print(num,i,len(indices[0]))
-                                                        for p in indices[0]:
-                                                            # print(num,i,len(indices[0]))
-                                                            images[i-seq_read_s,:,p] = frame[::slit_step,wr[p,0]]
-                                                        slitscounter += len(indices[0])
-                                            num += 1
-                                            etime = time.time()
-                                            newterval=(etime - stime)/(len(indices[0])+1)*1000
-                                            if Interval*3 < newterval and Interval!=0 and auto_memory_clear : 
-                                                gc.collect()
-                                                print("memoryclear", newterval ,Interval)
-                                            Interval = newterval
-                                            bar= '■'*int((num-minz)*progresscale) + "."*int((totalnum-(num-minz))*progresscale)
-                                            print(f"\r\033[K[\033[33m{bar}\033[39m] frame{(num-minz)/totalnum*100:.02f}%({minz}>{num}>{maxz}) Slits{slitscounter/totalslits*100:.03f}%({slitscounter}/{int(totalslits)}) : {round(Interval,2)}ms/slit",end="")
-                                            if memory_report : 
-                                                vmem = psutil.virtual_memory()
-                                                memory_stats.append([
-                                                    Interval,images.nbytes,vmem.total, vmem.available, vmem.used, vmem.percent,
-                                                    vmem.active, vmem.inactive, vmem.wired, vmem.free
-                                                ])
-                                        else: break
+                                        if not ret:
+                                            break
+                                        slitscounter += writer.add(num, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                                        if memory_report:
+                                            vmem = psutil.virtual_memory()
+                                            memory_stats.append([
+                                                time.time() - sstime, images.nbytes, vmem.total, vmem.available,
+                                                vmem.used, vmem.percent, vmem.active, vmem.inactive, vmem.wired, vmem.free
+                                            ])
+                                        self.print_progress(
+                                            current=slitscounter,
+                                            total=totalslits,
+                                            color_code="33",
+                                            suffix=f"frame={num} slits={slitscounter}/{totalslits}"
+                                        )
+                                    writer.flush()
                                     print("\r")
                                 else : 
                                      # === PyAV読み込み（HDR or use_pyav） ===
@@ -1177,17 +1144,11 @@ class RenderingMixin:
                                     print(f"PyAV処理 (format={pyav_fmt})")
                                     sstime = time.time()
                                     Interval=0
-                                    # wr_arrays = wr_array[seq_read_s:seq_read_e]
                                     wr_arrays = wr_array[range_start:range_end]
-                                    # wr_arrays = wr_array[range_start:range_end][indices[0]:indices[-1]]
-                                    # # === ここで前処理（1回だけ） ===
-                                    frame_to_indices = {} #dictionary型？
-                                    for local_i, wr in enumerate(wr_arrays):  # seq_read_s を引いたインデックスで保存
-                                        # print("事前にindiciesを作成中：",local_i)
-                                        for p, z in enumerate(wr[:, 1]):
-                                            frame_to_indices.setdefault(int(z*fps_scale), []).append((local_i, p))
-                                    # needed_frames = set(wr_arrays[:, :, 1]*fps_scale.astype(int).ravel())
-                                    needed_frames = set((wr_arrays[:, :, 1] * fps_scale).astype(int).ravel())
+                                    frame_map = self._build_frame_map(wr_arrays, fps_scale)
+                                    needed_frames = set(frame_map)
+                                    writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
+                                                        rgb=images, slit_step=slit_step, gap=indices[0])
                                     print(images.shape,len(needed_frames))
                                     
                                     start_time_sec = minz / fps #秒数単位に戻す
@@ -1211,18 +1172,7 @@ class RenderingMixin:
                                         img = frame_to_ndarray(frame, pyav_fmt,
                                                                rotation=getattr(self, "_active_rotation",
                                                                                 getattr(self, "input_rotation", 0)))
-
-                                        processed = self._process_frame(
-                                            img,
-                                            frame_index,
-                                            frame_to_indices,
-                                            wr_arrays,
-                                            images,
-                                            gap=indices[0],
-                                            slit_step=slit_step,
-                                        )
-                                        # print(processed)
-                                        slitscounter += processed
+                                        slitscounter += writer.add(frame_index, img)
 
                                         # --- 進捗表示 ---
                                         if slitscounter >= next_update:
@@ -1238,6 +1188,7 @@ class RenderingMixin:
                                         needed_frames.remove(frame_index)
                                         if not needed_frames:
                                             break
+                                    writer.flush()
                                     lbstime = time.time()
                                     Interval=lbstime-sstime
 
@@ -1353,29 +1304,24 @@ class RenderingMixin:
                             wr_arrays = wr_array[seq_read_s:seq_read_e]
 
                             # --- 事前マップ作成 ---
-                            frame_to_indices = {}
-                            for local_i, wr in enumerate(wr_arrays):
-                                for p, z in enumerate(wr[:, 1]):
-                                    frame_to_indices.setdefault(int(z), []).append((local_i, p))
-                            needed_frames = set(frame_to_indices.keys())
+                            frame_map = self._build_frame_map(wr_arrays)
+                            needed_frames = set(frame_map)
+                            writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
+                                                rgb=images, slit_step=slit_step)
                             # 開始位置へ1回だけシーク、以降は連続read（seekループ回避）
                             self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(minz))
                             num = int(minz)
                             while num <= int(maxz):
-                                ret, frame = self.cap.read()
-                                if not ret:
-                                    break
-                                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # BGR→RGB統一
-                                if num in needed_frames:
-                                    processed = self._process_frame(
-                                        frame,
-                                        num,
-                                        frame_to_indices,
-                                        wr_arrays,
-                                        images,
-                                        slit_step=slit_step,
-                                    )
-                                    slitscounter += processed
+                                if num not in needed_frames:
+                                    # 使わないコマは復号だけして、RGB への変換を省く
+                                    if not self.cap.grab():
+                                        break
+                                else:
+                                    ret, frame = self.cap.read()
+                                    if not ret:
+                                        break
+                                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # BGR→RGB統一
+                                    slitscounter += writer.add(num, frame)
                                     needed_frames.discard(num)
                                     # --- 進捗表示 ---
                                     if slitscounter >= next_update:
@@ -1389,6 +1335,7 @@ class RenderingMixin:
                                     if not needed_frames:
                                         break
                                 num += 1
+                            writer.flush()
                             #         lbstime = time.time()
                             #         Interval=lbstime-sstime
                             #         if out_type != 0 and self.sepVideoOut != 1 and separate_num == 1:
@@ -1466,13 +1413,11 @@ class RenderingMixin:
                             sstime = time.time()
                             Interval=0
                             wr_arrays = wr_array[seq_read_s:seq_read_e]
-                            # # === ここで前処理（1回だけ） ===
-                            frame_to_indices = {} #dictionary型？
-                            for local_i, wr in enumerate(wr_arrays):  # seq_read_s を引いたインデックスで保存
-                                # print("事前にindiciesを作成中：",local_i)
-                                for p, z in enumerate(wr[:, 1]):
-                                    frame_to_indices.setdefault(z, []).append((local_i, p))
-                            needed_frames = set(wr_arrays[:, :, 1].astype(int).ravel())
+                            frame_map = self._build_frame_map(wr_arrays)
+                            needed_frames = set(frame_map)
+                            writer = SlitWriter(frame_map, wr_arrays, self.scan_direction,
+                                                rgb=images, slit_step=slit_step,
+                                                yuv=(img_y, img_cb, img_cr) if use_yuv_native else None)
                             if use_yuv_native:
                                 print(f"Y={img_y.shape}, Cb={img_cb.shape}, Cr={img_cr.shape}")
                             else:
@@ -1492,31 +1437,14 @@ class RenderingMixin:
                                     continue
 
                                 if use_yuv_native:
-                                    # === YUV-native: プレーン直接取得（RGB変換なし） ===
-                                    # 420系入力は chroma が半分の高さなので 422p10le に揃える
-                                    if frame.format.name != "yuv422p10le":
-                                        frame = frame.reformat(format="yuv422p10le")
-                                    y_plane  = np.frombuffer(frame.planes[0], dtype=np.uint16).reshape(
-                                        frame.planes[0].height, frame.planes[0].line_size // 2)[:, :frame.width]
-                                    cb_plane = np.frombuffer(frame.planes[1], dtype=np.uint16).reshape(
-                                        frame.planes[1].height, frame.planes[1].line_size // 2)[:, :frame.width // 2]
-                                    cr_plane = np.frombuffer(frame.planes[2], dtype=np.uint16).reshape(
-                                        frame.planes[2].height, frame.planes[2].line_size // 2)[:, :frame.width // 2]
-
-                                    processed = self._process_frame_yuv(
-                                        y_plane, cb_plane, cr_plane,
-                                        frame_index,
-                                        frame_to_indices,
-                                        wr_arrays,
-                                        img_y, img_cb, img_cr,
-                                        slit_step=slit_step,
-                                    )
+                                    # === YUV-native: 必要な列/行だけをプレーンから写す（RGB変換なし） ===
+                                    processed = writer.add(frame_index, frame)
                                 elif use_col_rgb:
                                     # === 列先抽出RGB: 参照列だけYUV抽出→RGB変換 ===
                                     processed = self._process_frame_col_rgb(
                                         frame,
                                         frame_index,
-                                        frame_to_indices,
+                                        frame_map,
                                         wr_arrays,
                                         images,
                                         slit_step=slit_step,
@@ -1525,14 +1453,7 @@ class RenderingMixin:
                                     img = frame_to_ndarray(frame, pyav_fmt,
                                                            rotation=getattr(self, "_active_rotation",
                                                                             getattr(self, "input_rotation", 0)))
-                                    processed = self._process_frame(
-                                        img,
-                                        frame_index,
-                                        frame_to_indices,
-                                        wr_arrays,
-                                        images,
-                                        slit_step=slit_step,
-                                    )
+                                    processed = writer.add(frame_index, img)
                                 slitscounter += processed
 
                                 # --- 進捗表示 ---
@@ -1549,6 +1470,7 @@ class RenderingMixin:
                                 needed_frames.remove(frame_index)
                                 if not needed_frames:
                                     break
+                            writer.flush()
                             lbstime = time.time()
                             Interval=lbstime-sstime
 
@@ -1622,7 +1544,6 @@ class RenderingMixin:
                                         self._write_video_frame(_sink_kind, _sink_obj, (img_y[i], img_cb[i], img_cr[i]), out_type, xy_trans_out=xy_trans_out, rotate_direction=rotate_direction, use_yuv_native=True)
                                     else:
                                         self._write_video_frame(_sink_kind, _sink_obj, images[i], out_type, xy_trans_out=xy_trans_out, rotate_direction=rotate_direction)
-                                gc.collect()
                                 wetime = time.time()
                                 knterval = round(wetime - wstime)
                                 color = "31" if (self.sepVideoOut == 1 or separate_num == 1) else "32"
@@ -1644,7 +1565,6 @@ class RenderingMixin:
                                         self._write_video_frame(_sink_kind, _sink_obj, (img_y[i], img_cb[i], img_cr[i]), out_type, xy_trans_out=xy_trans_out, rotate_direction=rotate_direction, use_yuv_native=True)
                                     else:
                                         self._write_video_frame(_sink_kind, _sink_obj, images[i], out_type, xy_trans_out=xy_trans_out, rotate_direction=rotate_direction)
-                                gc.collect()
                                 wetime = time.time()
                                 knterval = round(wetime - wstime)
                                 color = "31"
@@ -1692,7 +1612,6 @@ class RenderingMixin:
                                         self._write_video_frame(_sink_kind, _sink_obj, (img_y[i], img_cb[i], img_cr[i]), out_type, xy_trans_out=xy_trans_out, rotate_direction=rotate_direction, use_yuv_native=True)
                                     else:
                                         self._write_video_frame(_sink_kind, _sink_obj, images[i], out_type, xy_trans_out=xy_trans_out, rotate_direction=rotate_direction)
-                                gc.collect()
                                 wetime = time.time()
                                 knterval = round(wetime - wstime)
                                 color = "31"
