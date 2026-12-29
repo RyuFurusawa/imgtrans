@@ -18,7 +18,7 @@ import numpy as np
 
 from ._jit_kernels import (
     _HAS_NUMBA,
-    _rgb_columns, _rgb_rows, _scatter_mean, _scatter_plane, _scatter_rgb,
+    _fill_empty, _rgb_columns, _rgb_rows, _scatter_mean, _scatter_plane, _scatter_rgb,
     _yuv_columns, _yuv_columns_rot, _yuv_rows, _yuv_rows_rot,
 )
 
@@ -84,18 +84,21 @@ class SlitWriter:
         missing : 読み込めなかったコマの番号。YUV のバッファは 0 のままだと緑になるので、
                   そのスリットを黒にする (RGB は 0 が黒なので何もしない)"""
         self.flush()
-        if self.yuv is None:
+        if self.yuv is None or not missing:
             return
+        # 1 コマずつ塗ると、そのたびに出力の全部の枚数を触って遅い。先に場所を集めて 1 度に塗る
+        lost = np.zeros((self.yuv[0].shape[0], self.n_slits), dtype=bool)
         for z in missing:
             i, p = self.frame_map[z]
-            i = i + self.gap
-            for plane, black in zip(self.yuv, (64, 512, 512)):
-                if self.vertical:
-                    at = (i, slice(None), p // 2 if self.half and black == 512 else p)
-                else:
-                    at = (i, p)
-                old = plane[at]
-                plane[at] = np.where(old == 0, black, old)  # 色差は隣のスリットが書いた値を残す
+            lost[i + self.gap, p] = True
+        fill = _fill_empty if _HAS_NUMBA else _fill_empty_numpy
+        fill(self.yuv[0], lost, self.vertical, 64)
+        if self.vertical and self.half:     # 色差は隣り合う 2 スリットで 1 つ
+            i, p = np.nonzero(lost)
+            lost = np.zeros((lost.shape[0], self.yuv[1].shape[2]), dtype=bool)
+            lost[i, p // 2] = True
+        for plane in self.yuv[1:]:          # 隣のスリットが書いた色差は残る
+            fill(plane, lost, self.vertical, 512)
 
     def flush(self):
         """縦スキャンでためているコマを、出力バッファへ書く。"""
@@ -252,3 +255,9 @@ def _scatter_numpy(ring, e, x, i, p, out):
 
 def _scatter_mean_numpy(ring, e, x, i, p, out):
     out[i, :, p] = _mean(out[i, :, p], ring[e, :, x])
+
+
+def _fill_empty_numpy(plane, lost, vertical, value):
+    for i in np.flatnonzero(lost.any(axis=1)):
+        at = lost[i] if vertical else lost[i][:, None]
+        np.copyto(plane[i], value, where=at & (plane[i] == 0))

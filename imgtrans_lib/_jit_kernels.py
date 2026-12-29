@@ -238,6 +238,20 @@ def _yuv_rows_rot(y, cb, cr, c420, step, sy, i, p, img_y, img_cb, img_cr, half):
 
 
 @njit(cache=True, parallel=True, nogil=True)
+def _fill_empty(plane, lost, vertical, value):
+    """lost[出力枚, スリット] が True のスリットのうち、0 のままの画素を value にする"""
+    for i in prange(plane.shape[0]):
+        if not lost[i].any():
+            continue
+        for row in range(plane.shape[1]):
+            if not vertical and not lost[i, row]:
+                continue
+            for col in range(plane.shape[2]):
+                if plane[i, row, col] == 0 and (not vertical or lost[i, col]):
+                    plane[i, row, col] = value
+
+
+@njit(cache=True, parallel=True, nogil=True)
 def _rgb_rows(img, step, sy, i, p, images):
     """横スキャン: RGB の行 sy[k] を出力 (i[k], p[k]) へ写す"""
     w = images.shape[2]
