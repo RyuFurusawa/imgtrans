@@ -684,7 +684,7 @@ class DataOpsMixin:
       2: OUT_H265
           - HEVC / H.265 コーデック。
           - HDR10 (PQ, BT.2020, 10bit) 出力。
-          - GPUエンコード（VideoToolbox）対応。
+          - CPUでエンコード。hw_h265 = True でMacに内蔵のエンコーダを使う (5 も同じ)。
           - 高画質・高圧縮率・視聴向け。
     
       3: OUT_PRORES_422

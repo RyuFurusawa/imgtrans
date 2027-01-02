@@ -18,7 +18,7 @@ import numpy as np
 import av
 
 from ._color import MATRICES
-from ._hw_prores import to_hw_prores
+from ._hw_encode import to_hw_h265, to_hw_prores
 from ._utils import extract_base_string
 
 
@@ -39,7 +39,7 @@ def _rgb_to_yuv_args(sdr, dtype, legacy_color):
 
 def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_end=None,
                          out_type=None, images=None, per_frame=False, separate_out=False,
-                         legacy_color=False, hw_prores=False):
+                         legacy_color=False, hw_prores=False, hw_h265=False, hw_h265_quality=50):
     """
     npy データを動画に変換する統合関数。
     以下のすべてのユースケースに対応:
@@ -78,6 +78,10 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
 
     hw_prores:
         True → ProRes (out_type 3 / 4 / 6) を Mac のハードウェアで書き出す
+
+    hw_h265, hw_h265_quality:
+        hw_h265=True → H.265 (out_type 2 / 5) を Mac のハードウェアで書き出す。
+        hw_h265_quality は画質 (1〜100)。上げるときれいになり、ファイルも大きくなる
     """
     # --- out_type 定数 ---
     OT_H264         = 1
@@ -138,7 +142,8 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
             sep_out_dir = out_dir + f"_sep{idx}"
             print(f"\n--- separate_out: {idx+1}/{len(sorted_files)} ---")
             rendered_npys_to_mov(sep_out_dir, npys_path=npy_file, out_fps=out_fps, out_type=out_type,
-                                 legacy_color=legacy_color, hw_prores=hw_prores)
+                                 legacy_color=legacy_color, hw_prores=hw_prores,
+                                 hw_h265=hw_h265, hw_h265_quality=hw_h265_quality)
         return
 
     # ========================================================
@@ -290,6 +295,8 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
         cmd[at:at] = _rgb_to_yuv_args(out_type in (OT_H265_SDR, OT_PRORES_422_SDR), dtype, legacy_color)
     if hw_prores:
         cmd = to_hw_prores(cmd, width, height)
+    if hw_h265:
+        cmd = to_hw_h265(cmd, width, height, hw_h265_quality, legacy_color)
 
     print("FFmpeg CMD:", " ".join(cmd))
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -330,7 +337,8 @@ def rendered_npys_to_mov(out_dir, npys_path=None, out_fps=30, sep_start=0, sep_e
 
 def rearrange_wide_video(output_path, input_path=None, npys_path=None,
                          sep_start=0, sep_end=None,
-                         roll_offset=0, out_fps=30, out_type=None, legacy_color=False, hw_prores=False):
+                         roll_offset=0, out_fps=30, out_type=None, legacy_color=False, hw_prores=False,
+                         hw_h265=False, hw_h265_quality=50):
     """
     横長動画（W×H）を中央で分割し上下に再配置して (W//2)×(2H) の動画を生成する。
     入力は動画ファイル(input_path)または sep-*.npy フォルダ(npys_path)のどちらかを指定。
@@ -356,6 +364,7 @@ def rearrange_wide_video(output_path, input_path=None, npys_path=None,
         out_type    : 出力コーデック（drawManeuver 定数、None = cv2 mp4v）
         legacy_color: rendered_npys_to_mov と同じ（True = 色を直す前と同じ変換）
         hw_prores   : rendered_npys_to_mov と同じ（True = ProRes を Mac のハードウェアで書き出す）
+        hw_h265, hw_h265_quality : rendered_npys_to_mov と同じ（H.265 を Mac のハードウェアで書き出す）
     """
     if input_path is None and npys_path is None:
         raise ValueError("input_path か npys_path のどちらかを指定してください")
@@ -525,6 +534,8 @@ def rearrange_wide_video(output_path, input_path=None, npys_path=None,
             cmd[at:at] = _rgb_to_yuv_args(out_type in (OT_H265_SDR, OT_PRORES_422_SDR), npy_dtype, legacy_color)
         if hw_prores:
             cmd = to_hw_prores(cmd, out_w, out_h)
+        if hw_h265:
+            cmd = to_hw_h265(cmd, out_w, out_h, hw_h265_quality, legacy_color)
 
         print("FFmpeg CMD:", " ".join(cmd))
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)

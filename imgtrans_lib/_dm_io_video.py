@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from ._color import MATRICES
-from ._hw_prores import to_hw_prores
+from ._hw_encode import to_hw_h265, to_hw_prores
 from ._utils import append_to_logfile
 
 
@@ -307,6 +307,8 @@ class IOVideoMixin:
             cmd = self._build_ffmpeg_cmd(out_path, width, height, fps, out_type, use_yuv_native=use_yuv_native)
             if self.hw_prores:
                 cmd = to_hw_prores(cmd, width, height)
+            if self.hw_h265:
+                cmd = to_hw_h265(cmd, width, height, self.hw_h265_quality, self.legacy_color)
             print("FFmpeg CMD:", " ".join(cmd))
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             self._last_out_path = out_path   # colr remux 用に保存

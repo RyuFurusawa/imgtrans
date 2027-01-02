@@ -52,6 +52,11 @@ class CoreMixin:
     # 画素の値は、ソフトウェア (prores_ks) で書いたときとわずかに違う。使えないときは prores_ks で書く。
     hw_prores = False
 
+    # True にすると、H.265 (out_type 2 / 5) を Mac のハードウェアで書き出す。数倍速く、ファイルは大きくなる。
+    # 使えないときは libx265 で書く。hw_h265_quality は画質 (1〜100) で、上げるときれいになり、ファイルも大きくなる。
+    hw_h265 = False
+    hw_h265_quality = 50
+
 
     # ===== 出力エンコーダ定義 =====
     _ENCODERS = {
