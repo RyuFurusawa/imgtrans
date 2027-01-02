@@ -2280,15 +2280,17 @@ A full `addTrans(3000)` render of 4K HDR footage took 1.6 min on an M4 Max, down
 
 `hw_h265_quality` (1–100, default 50) sets the quality. Higher values look better and make larger files. The table shows the file size of 4K frames (scaled to 3,000 frames) and how close they are to the original (luma PSNR, higher is closer).
 
-| Footage and movement | `libx265` (default) | `hw_h265`, 50 | 60 | 70 |
-|---|---:|---:|---:|---:|
-| HDR, `addTrans(3000)` | 150 MB, 37.8 dB | 261 MB, 39.2 dB | 731 MB, 42.2 dB | 1.9 GB, 46.5 dB |
-| HDR, tilted slice | 99 MB, 37.4 dB | 207 MB, 38.3 dB | 534 MB, 42.7 dB | 1.3 GB, 47.1 dB |
-| 10-bit SDR, `addTrans(3000)` | 34 MB, 44.5 dB | 37 MB, 42.9 dB | 85 MB, 46.7 dB | 248 MB, 50.4 dB |
-| 10-bit SDR, tilted slice | 34 MB, 45.9 dB | 58 MB, 46.5 dB | 145 MB, 50.1 dB | 413 MB, 53.7 dB |
+| Footage and movement | `libx265` (default) | `hw_h265`, 50 | 55 | 60 | 70 |
+|---|---:|---:|---:|---:|---:|
+| HDR, `addTrans(3000)` | 150 MB, 37.8 dB | 261 MB, 39.2 dB | 538 MB, 41.2 dB | 731 MB, 42.2 dB | 1.9 GB, 46.5 dB |
+| HDR, tilted slice | 99 MB, 37.4 dB | 207 MB, 38.3 dB | 424 MB, 41.2 dB | 534 MB, 42.7 dB | 1.3 GB, 47.1 dB |
+| 10-bit SDR, `addTrans(3000)` | 34 MB, 44.5 dB | 37 MB, 42.9 dB | 74 MB, 45.6 dB | 85 MB, 46.7 dB | 248 MB, 50.4 dB |
+| 10-bit SDR, tilted slice | 34 MB, 45.9 dB | 58 MB, 46.5 dB | 105 MB, 48.9 dB | 145 MB, 50.1 dB | 413 MB, 53.7 dB |
+
+At the default of 50, HDR was 0.9–1.4 dB above `libx265` and SDR `addTrans(3000)` was 1.6 dB below it. Flat colors were off by up to 1.2%, against up to 0.5% with `libx265`. At 55, all four rows and the flat colors match or beat `libx265`, and the files are 2–4 times larger.
 
 - **Pixel values**: not identical to those written by `libx265`. Color tags, frame counts and timestamps are the same.
-- **Joining files**: to join separately rendered files without re-encoding, render all of them with the same `hw_h265` and `hw_h265_quality`. Joining them with files written by `libx265`, or at a different quality, breaks the picture of the later file.
+- **Joining files**: to join separately rendered files without re-encoding, render all of them with the same `hw_h265` and `hw_h265_quality`. Joining them with files written by `libx265`, or at a different quality, breaks the picture of the later file. This includes parts that fell back to `libx265` for the reasons below.
 - **When it cannot be used**: it falls back to `libx265` and prints the reason in these cases.
   - Macs that cannot encode this format at a set quality
   - Sizes the built-in encoder does not accept (on an M4 Max, 16384×2160 works and 16888×2000 does not)
@@ -2297,7 +2299,7 @@ A full `addTrans(3000)` render of 4K HDR footage took 1.6 min on an M4 Max, down
 - Videos with an odd width or height cannot be written as H.265 by either encoder (as before). Use ProRes for them.
 - It has no effect on the H.265 output of `overlay_tc_rate`.
 - For `rendered_npys_to_mov` / `rearrange_wide_video`, pass arguments such as `hw_h265=True` and `hw_h265_quality=60`.
-- **Compared with `OUT_H265_HW` (7)**: 7 uses the same encoder, but its quality cannot be set. On frames that change completely every time, 7 dropped to 21.0 dB, against 28.2 dB with `libx265` and 32.9 dB with the default `hw_h265`. 7 also writes SDR with 4:2:0 chroma (`out_type=5` with `hw_h265` keeps 4:2:2).
+- **Compared with `OUT_H265_HW` (7)**: 7 uses the same encoder, but its quality cannot be set; it limits the size instead. On frames that change completely every time, it stayed at 0.6 GB per 3,000 frames but dropped to 21.0 dB (`libx265`: 1.8 GB, 28.2 dB). `hw_h265` holds the quality, so the size has no upper limit (3.4 GB and 32.9 dB for the same frames). 7 also writes SDR with 4:2:0 chroma (`out_type=5` with `hw_h265` keeps 4:2:2).
 
 ## `pretransprocess`
 Quickly renders a preview video with `data` thinned to `outnums` frames at 10 fps — for checking the maneuver before a full render. Aborts with an error message when the time coordinates are out of range.
