@@ -2296,7 +2296,7 @@ At the default of 50, HDR was 0.9–1.4 dB above `libx265` and SDR `addTrans(300
   - Sizes the built-in encoder does not accept (on an M4 Max, 16384×2160 works and 16888×2000 does not)
   - PQ footage with an ffmpeg that cannot attach the HDR10 brightness metadata (8.0 cannot, 9.0.1 can; HLG and SDR work with either)
   - `legacy_color = True`
-- Videos with an odd width or height cannot be written as H.265 by either encoder (as before). Use ProRes for them.
+- Videos with an odd width cannot be written as H.265 by either encoder (as before). Videos with an odd height can be written with `out_type=5`, which uses `libx265` for them, but not with `out_type=2`. ProRes can write both.
 - It has no effect on the H.265 output of `overlay_tc_rate`.
 - For `rendered_npys_to_mov` / `rearrange_wide_video`, pass arguments such as `hw_h265=True` and `hw_h265_quality=60`.
 - **Compared with `OUT_H265_HW` (7)**: 7 uses the same encoder, but its quality cannot be set; it limits the size instead. On frames that change completely every time, it stayed at 0.6 GB per 3,000 frames but dropped to 21.0 dB (`libx265`: 1.8 GB, 28.2 dB). `hw_h265` holds the quality, so the size has no upper limit (3.4 GB and 32.9 dB for the same frames). 7 also writes SDR with 4:2:0 chroma (`out_type=5` with `hw_h265` keeps 4:2:2).
