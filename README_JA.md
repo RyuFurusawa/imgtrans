@@ -911,6 +911,7 @@ bm.audio_video_out(rendered_audio="rec_from_supercollider.aiff")
 1. **force_hdr_mode**: HDR出力モードの強制設定。`None`=入力に従う、`"hlg"`=HLG強制、`"pq"`=PQ強制。
 1. **legacy_color**: `True` にすると、2026年12月に色のずれを直す前と同じ色で書き出す（既定は `False`）。詳しくは[以前の色で書き出す](#以前の色で書き出すlegacy_color)。
 1. **hw_prores**: `True` にすると、ProRes を Mac に内蔵のエンコーダで速く書き出す（既定は `False`）。詳しくは[ProRes を速く書き出す](#prores-を速く書き出すhw_prores)。
+1. **hw_h265** / **hw_h265_quality**: `hw_h265` を `True` にすると、H.265 を Mac に内蔵のエンコーダで速く書き出す（既定は `False`）。`hw_h265_quality` はその画質（1〜100、既定は `50`）。詳しくは[H.265 を速く書き出す](#h265-を速く書き出すhw_h265)。
 1. **log**: 軌道操作ログ文字列。各メソッド呼び出しごとに蓄積され、出力ファイル名の生成に使用。
 1. **infolog**: 情報ログ文字列。`info_setting`で使用。
 1. **depth_to_sel_recfps**: 深度から選択記録FPSへのマッピング配列。マルチFPSレンダリングで使用。
@@ -2337,11 +2338,11 @@ bm.new_transprocess(render_clip_start=100, render_clip_end=500)
 | `4` | `OUT_PRORES_4444` | prores_ks | yuv444p10le (10bit) | HDR BT.2020 | .mov | ProRes 4444。解像度制限なし |
 | `5` | `OUT_H265_SDR` | libx265 | yuv422p10le (10bit) | SDR BT.709 | .mp4 | SDRカラータグ付きH.265 |
 | `6` | `OUT_PRORES_422_SDR` | prores_ks | yuv422p10le (10bit) | SDR BT.709 | .mov | SDRカラータグ付きProRes 422 HQ |
-| `7` | `OUT_H265_HW` | hevc_videotoolbox | p010le (10bit) | HDR10 PQ/HLG BT.2020 | .mp4 | macOS VideoToolbox ハードウェアエンコード。ソフトウェア libx265 より高速 |
+| `7` | `OUT_H265_HW` | hevc_videotoolbox | p010le (10bit) | HDR10 PQ/HLG BT.2020 | .mp4 | macOS VideoToolbox ハードウェアエンコード。ソフトウェア libx265 より高速。画質は指定できない（指定するなら [`hw_h265`](#h265-を速く書き出すhw_h265)） |
 
 > **解像度制限**: H.264は最大4096×2160、H.265は最大8192×4320。これらを超える解像度（パノラマレンダリング等）にはProRes（`OUT_PRORES_422` または `OUT_PRORES_422_SDR`）を使用してください。
 
-> **`rendered_npys_to_mov`**: 分割レンダリングされたnpyファイルを結合するスタンドアロン関数も、上記すべての`out_type`に対応しています。`out_type=None`（デフォルト）で従来のcv2 mp4v出力。
+> **`rendered_npys_to_mov`**: 分割レンダリングされたnpyファイルを結合するスタンドアロン関数も、上記の`1`〜`6`の`out_type`に対応しています。`out_type=None`（デフォルト）で従来のcv2 mp4v出力。
 > ```python
 > import imgtrans
 > imgtrans.rendered_npys_to_mov(
@@ -2379,6 +2380,40 @@ bm.new_transprocess(out_type=bm.OUT_PRORES_422)
   - `prores_videotoolbox` の入っていない ffmpeg
 - `rendered_npys_to_mov` / `rearrange_wide_video` / `export_segments` では、引数で `hw_prores=True` を渡します。
 - 透過つきの ProRes 4444（`overlay_tc_rate(text_only=True)` と `maneuver_2dplot(video_alpha=True)`）には効きません。
+
+### H.265 を速く書き出す（`hw_h265`）
+
+H.265（`out_type` の 2 / 5）を、Mac に内蔵の H.265 エンコーダで書き出します。10bit の素材で `out_type` を指定せず、自動で H.265 になるときにも効きます。
+
+```python
+bm = imgtrans.drawManeuver(videopath, sd=1)
+bm.hw_h265 = True           # レンダリングの前に指定する
+bm.addTrans(3000)
+bm.new_transprocess()
+```
+
+4K HDR の素材で `addTrans(3000)` を通しで書き出すと、M4 Max で `libx265`（既定）の 5.5 分が 1.6 分になりました。ファイルは 152 MB から 248 MB に増えました。
+
+画質は `hw_h265_quality`（1〜100、既定は 50）で決めます。上げるときれいになり、ファイルも大きくなります。下の表は、4K の画を書いたときのファイルの大きさ（3,000 枚あたりに換算）と、元の画との近さ（輝度の PSNR。大きいほど近い）です。
+
+| 素材と動き | `libx265`（既定） | `hw_h265`、50 | 60 | 70 |
+|---|---:|---:|---:|---:|
+| HDR、`addTrans(3000)` | 150 MB、37.8 dB | 261 MB、39.2 dB | 731 MB、42.2 dB | 1.9 GB、46.5 dB |
+| HDR、傾けた断面 | 99 MB、37.4 dB | 207 MB、38.3 dB | 534 MB、42.7 dB | 1.3 GB、47.1 dB |
+| SDR 10bit、`addTrans(3000)` | 34 MB、44.5 dB | 37 MB、42.9 dB | 85 MB、46.7 dB | 248 MB、50.4 dB |
+| SDR 10bit、傾けた断面 | 34 MB、45.9 dB | 58 MB、46.5 dB | 145 MB、50.1 dB | 413 MB、53.7 dB |
+
+- **画素の値**: `libx265` で書いたものとは一致しません。色のタグ、コマ数、時刻は同じです。
+- **つなぐとき**: 分割して書いたファイルを、圧縮し直さずに 1 本につなぐときは、全部を同じ `hw_h265` と `hw_h265_quality` で書き出してください。`libx265` で書いたものや、違う画質で書いたものとつなぐと、後ろの画が壊れます。
+- **使えないとき**: 次の場合は自動で `libx265` に戻り、理由を表示します。
+  - この形式を画質の指定つきで書けない Mac
+  - 内蔵エンコーダが対応しない大きさ（M4 Max では 16384×2160 は書けて、16888×2000 は書けない）
+  - PQ の素材で、HDR10 の明るさの情報を付けられない ffmpeg のとき（8.0 は付けられず、9.0.1 は付けられる。HLG と SDR はどちらでも書ける）
+  - `legacy_color = True`
+- 幅か高さが奇数の映像は、どちらのエンコーダでも H.265 で書けません（これまでと同じ）。ProRes を使ってください。
+- `overlay_tc_rate` の H.265 には効きません。
+- `rendered_npys_to_mov` / `rearrange_wide_video` では、引数で `hw_h265=True` と `hw_h265_quality=60` のように渡します。
+- **`OUT_H265_HW`（7）との違い**: 7 も同じエンコーダを使いますが、画質を指定できません。画面全体がコマごとに大きく変わる画では、`libx265` の 28.2 dB に対して 7 は 21.0 dB まで落ち、`hw_h265` の既定は 32.9 dB でした。また 7 は SDR でも色の解像度が 4:2:0 になります（`out_type=5` と `hw_h265` なら 4:2:2）。
 
 ## `pretransprocess`
 `data`を`outnums`フレームに間引いた低解像度・低fps（10fps）のプレビュー動画を高速に書き出します。本番レンダリング前の軌道確認用です。時間座標が範囲外の場合はエラーメッセージを出して中断します。
@@ -2481,6 +2516,7 @@ imgtrans.export_segments("src.mp4", "segments/", segment_sec=10, recfps=480)
 - `per_frame`(bool, default: `False`): 1フレーム1npy形式。
 - `separate_out`(bool, default: `False`): sepごとに個別動画として出力。
 - `hw_prores`(bool, default: `False`): `True`でMacに内蔵のProResエンコーダを使う。
+- `hw_h265`(bool, default: `False`) / `hw_h265_quality`(default: `50`): `True`でMacに内蔵のH.265エンコーダを使う。画質は1〜100。
 
 ```python
 imgtrans.rendered_npys_to_mov("out/", npys_path="tmp/", sep_start=1, sep_end=6)
@@ -2495,6 +2531,7 @@ imgtrans.rendered_npys_to_mov("out/", npys_path="tmp/", sep_start=1, sep_end=6)
 - `sep_start`/`sep_end`(int, optional): npy入力時の範囲。
 - `out_fps`(int, default: `30`) / `out_type`(int, optional): 出力設定。
 - `hw_prores`(bool, default: `False`): `True`でMacに内蔵のProResエンコーダを使う。
+- `hw_h265`(bool, default: `False`) / `hw_h265_quality`(default: `50`): `True`でMacに内蔵のH.265エンコーダを使う。画質は1〜100。
 
 ### `rendered_mov_to_seq`
 レンダリング済み動画からフレームを静止画として切り出します（ffmpegベース・HDR色空間対応）。

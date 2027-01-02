@@ -966,6 +966,7 @@ The class initialization method takes the attributes of the video path, scan dir
 1. **force_hdr_mode**: Force specific HDR output mode. `None` = follow input, `"hlg"` = force HLG, `"pq"` = force PQ.
 1. **legacy_color**: When `True`, renders with the colors used before the color fix of December 2026 (default `False`). See [Rendering with the previous colors](#rendering-with-the-previous-colors-legacy_color).
 1. **hw_prores**: When `True`, encodes ProRes with the faster encoder built into the Mac (default `False`). See [Faster ProRes output](#faster-prores-output-hw_prores).
+1. **hw_h265** / **hw_h265_quality**: When `hw_h265` is `True`, encodes H.265 with the faster encoder built into the Mac (default `False`). `hw_h265_quality` sets its quality (1–100, default `50`). See [Faster H.265 output](#faster-h265-output-hw_h265).
 1. **log**: Accumulated maneuver operation log string. Built up by each method call for output filename generation.
 1. **infolog**: Accumulated info log string. Used by `info_setting`.
 1. **depth_to_sel_recfps**: Array mapping depth to selected recording FPS. Used in multi-FPS rendering.
@@ -2221,11 +2222,11 @@ bm.new_transprocess(render_clip_start=100, render_clip_end=500)
 | `4` | `OUT_PRORES_4444` | prores_ks | yuv444p10le (10bit) | HDR BT.2020 | .mov | ProRes 4444. No resolution limit |
 | `5` | `OUT_H265_SDR` | libx265 | yuv422p10le (10bit) | SDR BT.709 | .mp4 | H.265 with SDR color tags |
 | `6` | `OUT_PRORES_422_SDR` | prores_ks | yuv422p10le (10bit) | SDR BT.709 | .mov | ProRes 422 HQ with SDR color tags |
-| `7` | `OUT_H265_HW` | hevc_videotoolbox | p010le (10bit) | HDR10 PQ/HLG BT.2020 | .mp4 | macOS VideoToolbox hardware encode. Faster than software libx265 |
+| `7` | `OUT_H265_HW` | hevc_videotoolbox | p010le (10bit) | HDR10 PQ/HLG BT.2020 | .mp4 | macOS VideoToolbox hardware encode. Faster than software libx265. The quality cannot be set (use [`hw_h265`](#faster-h265-output-hw_h265) for that) |
 
 > **Resolution limits**: H.264 is limited to 4096×2160, H.265 to 8192×4320. For resolutions exceeding these limits (e.g. wide panoramic renders), use ProRes (`OUT_PRORES_422` or `OUT_PRORES_422_SDR`).
 
-> **`rendered_npys_to_mov`**: The standalone function for combining split-rendered npy files also supports all `out_type` values above. Pass `out_type=None` (default) for legacy cv2 mp4v output.
+> **`rendered_npys_to_mov`**: The standalone function for combining split-rendered npy files also supports `out_type` `1`–`6` above. Pass `out_type=None` (default) for legacy cv2 mp4v output.
 > ```python
 > import imgtrans
 > imgtrans.rendered_npys_to_mov(
@@ -2263,6 +2264,40 @@ bm.new_transprocess(out_type=bm.OUT_PRORES_422)
   - An ffmpeg build without `prores_videotoolbox`
 - For `rendered_npys_to_mov` / `rearrange_wide_video` / `export_segments`, pass `hw_prores=True`.
 - It has no effect on ProRes 4444 with transparency (`overlay_tc_rate(text_only=True)` and `maneuver_2dplot(video_alpha=True)`).
+
+### Faster H.265 output (`hw_h265`)
+
+Encodes H.265 (`out_type` 2 / 5) with the H.265 encoder built into the Mac. It also applies when 10-bit footage is rendered without an `out_type` and becomes H.265 automatically.
+
+```python
+bm = imgtrans.drawManeuver(videopath, sd=1)
+bm.hw_h265 = True           # set this before rendering
+bm.addTrans(3000)
+bm.new_transprocess()
+```
+
+A full `addTrans(3000)` render of 4K HDR footage took 1.6 min on an M4 Max, down from 5.5 min with `libx265` (the default). The file grew from 152 MB to 248 MB.
+
+`hw_h265_quality` (1–100, default 50) sets the quality. Higher values look better and make larger files. The table shows the file size of 4K frames (scaled to 3,000 frames) and how close they are to the original (luma PSNR, higher is closer).
+
+| Footage and movement | `libx265` (default) | `hw_h265`, 50 | 60 | 70 |
+|---|---:|---:|---:|---:|
+| HDR, `addTrans(3000)` | 150 MB, 37.8 dB | 261 MB, 39.2 dB | 731 MB, 42.2 dB | 1.9 GB, 46.5 dB |
+| HDR, tilted slice | 99 MB, 37.4 dB | 207 MB, 38.3 dB | 534 MB, 42.7 dB | 1.3 GB, 47.1 dB |
+| 10-bit SDR, `addTrans(3000)` | 34 MB, 44.5 dB | 37 MB, 42.9 dB | 85 MB, 46.7 dB | 248 MB, 50.4 dB |
+| 10-bit SDR, tilted slice | 34 MB, 45.9 dB | 58 MB, 46.5 dB | 145 MB, 50.1 dB | 413 MB, 53.7 dB |
+
+- **Pixel values**: not identical to those written by `libx265`. Color tags, frame counts and timestamps are the same.
+- **Joining files**: to join separately rendered files without re-encoding, render all of them with the same `hw_h265` and `hw_h265_quality`. Joining them with files written by `libx265`, or at a different quality, breaks the picture of the later file.
+- **When it cannot be used**: it falls back to `libx265` and prints the reason in these cases.
+  - Macs that cannot encode this format at a set quality
+  - Sizes the built-in encoder does not accept (on an M4 Max, 16384×2160 works and 16888×2000 does not)
+  - PQ footage with an ffmpeg that cannot attach the HDR10 brightness metadata (8.0 cannot, 9.0.1 can; HLG and SDR work with either)
+  - `legacy_color = True`
+- Videos with an odd width or height cannot be written as H.265 by either encoder (as before). Use ProRes for them.
+- It has no effect on the H.265 output of `overlay_tc_rate`.
+- For `rendered_npys_to_mov` / `rearrange_wide_video`, pass arguments such as `hw_h265=True` and `hw_h265_quality=60`.
+- **Compared with `OUT_H265_HW` (7)**: 7 uses the same encoder, but its quality cannot be set. On frames that change completely every time, 7 dropped to 21.0 dB, against 28.2 dB with `libx265` and 32.9 dB with the default `hw_h265`. 7 also writes SDR with 4:2:0 chroma (`out_type=5` with `hw_h265` keeps 4:2:2).
 
 ## `pretransprocess`
 Quickly renders a preview video with `data` thinned to `outnums` frames at 10 fps — for checking the maneuver before a full render. Aborts with an error message when the time coordinates are out of range.
@@ -2366,6 +2401,7 @@ Unified converter from npy data to a video. Accepts a folder of sep-*.npy files,
 - `per_frame`(bool, default: `False`): One-npy-per-frame layout.
 - `separate_out`(bool, default: `False`): Output one video per sep instead.
 - `hw_prores`(bool, default: `False`): `True` uses the ProRes encoder built into the Mac.
+- `hw_h265`(bool, default: `False`) / `hw_h265_quality`(default: `50`): `True` uses the H.265 encoder built into the Mac. Quality is 1–100.
 
 ```python
 imgtrans.rendered_npys_to_mov("out/", npys_path="tmp/", sep_start=1, sep_end=6)
@@ -2380,6 +2416,7 @@ Splits a wide panorama video (W×H) at the center and stacks the halves vertical
 - `sep_start`/`sep_end`(int, optional): Range for npy input.
 - `out_fps`(int, default: `30`) / `out_type`(int, optional): Output settings.
 - `hw_prores`(bool, default: `False`): `True` uses the ProRes encoder built into the Mac.
+- `hw_h265`(bool, default: `False`) / `hw_h265_quality`(default: `50`): `True` uses the H.265 encoder built into the Mac. Quality is 1–100.
 
 ### `rendered_mov_to_seq`
 Extracts frames from a rendered video as still images (ffmpeg-based, HDR-color aware).
